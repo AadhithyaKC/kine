@@ -1,0 +1,8 @@
+target/
+*.mp4
+*.webm
+*.mov
+*.png
+*.old.*.exe
+.DS_Store
+Thumbs.db
