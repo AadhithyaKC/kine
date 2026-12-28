@@ -94,9 +94,9 @@ fn wave_height_detailed(xz: vec2<f32>, dist: f32) -> f32 {
         let r1 = vec2<f32>(0.72, 0.69);
         let r2 = vec2<f32>(-0.64, 0.77);
         let r3 = vec2<f32>(0.21, 0.98);
-        let c1 = (sea_octave(vec2<f32>(dot(xz, r1) * 2.3 + t * 2.4, dot(xz, vec2<f32>(-r1.y, r1.x)) * 1.3), 1.25) - 0.45) * 0.095;
-        let c2 = (sea_octave(vec2<f32>(dot(xz, r2) * 4.4 - t * 3.1, dot(xz, vec2<f32>(-r2.y, r2.x)) * 2.4), 1.15) - 0.45) * 0.042;
-        let c3 = (noise2(xz * 3.2 + vec2<f32>(t * 1.2, -t * 0.9)) - 0.5) * 0.035;
+        let c1 = (sea_octave(vec2<f32>(dot(xz, r1) * 2.3 + t * 2.4, dot(xz, vec2<f32>(-r1.y, r1.x)) * 1.3), 1.25) - 0.45) * 0.16;
+        let c2 = (sea_octave(vec2<f32>(dot(xz, r2) * 4.4 - t * 3.1, dot(xz, vec2<f32>(-r2.y, r2.x)) * 2.4), 1.15) - 0.45) * 0.075;
+        let c3 = (noise2(xz * 3.2 + vec2<f32>(t * 1.2, -t * 0.9)) - 0.5) * 0.055;
         h = h + (c1 + c2 + c3) * detail_fade;
     }
     return h;
@@ -117,7 +117,20 @@ fn hg_phase(cos_th: f32, g: f32) -> f32 {
     return (1.0 - g2) / max(4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_th, 0.04), 1.5), 1e-4);
 }
 
-fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>) -> vec3<f32> {
+fn cloud_density_at(dir: vec3<f32>) -> f32 {
+    if (dir.y <= 0.008) {
+        return 0.0;
+    }
+    let cloud_t = min(42.0 / max(dir.y, 0.025), 650.0);
+    let cloud_uv = dir.xz * cloud_t * 0.018 + vec2<f32>(u.time * 0.022, u.time * 0.009);
+    let w = fbm2(cloud_uv * 0.75);
+    let c_base = fbm2(cloud_uv * 1.45 + vec2<f32>(w * 1.6, -w * 0.9));
+    let c_fine = fbm2(cloud_uv * 3.9 + vec2<f32>(c_base * 2.1, u.time * 0.035));
+    let c_dens = c_base * 0.72 + c_fine * 0.28;
+    return smoothstep(0.36, 0.80, c_dens) * smoothstep(0.008, 0.14, dir.y);
+}
+
+fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>, include_discs: bool) -> vec3<f32> {
     let y = clamp(rd.y, 0.0, 1.0);
     let hor = max(exp(-abs(rd.y) * 6.5), 1e-5);
     let cos1 = dot(rd, sun1_dir);
@@ -128,16 +141,23 @@ fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>) -> ve
     let horizon = vec3<f32>(0.34, 0.19, 0.10);
     var sky = mix(zenith, horizon, pow(hor, 1.35) * 0.86 + (1.0 - y) * 0.14);
 
-    // Rayleigh + HG Mie forward scattering (g = 0.80) for primary warm sun & cool companion star
+    // Rayleigh + HG Mie forward scattering (warm golden Mie1 always active for horizon/water glow; solar discs & blue Mie2 only in direct sky)
     let ray_term = 0.75 * (1.0 + cos1 * cos1) * vec3<f32>(0.020, 0.035, 0.082);
-    let mie1 = vec3<f32>(1.0, 0.42, 0.10) * (hg_phase(cos1, 0.80) * 1.45);
-    let mie2 = vec3<f32>(0.16, 0.44, 0.92) * (hg_phase(cos2, 0.85) * 0.32);
-    sky = sky + ray_term * 0.35 + mie1 + mie2;
+    let mie1_scale = select(0.90, 1.0, include_discs);
+    let mie1 = vec3<f32>(1.0, 0.42, 0.10) * (hg_phase(cos1, 0.80) * 1.40) * mie1_scale;
+    sky = sky + ray_term * 0.35 + mie1;
 
-    // Crisp twin solar discs
-    let sun1_disc = vec3<f32>(11.0, 5.8, 1.6) * pow(max(cos1, 1e-5), 420.0);
-    let sun2_disc = vec3<f32>(2.2, 4.8, 9.5) * pow(max(cos2, 1e-5), 900.0);
-    sky = sky + sun1_disc + sun2_disc;
+    if (include_discs) {
+        let mie2 = vec3<f32>(0.12, 0.34, 0.90) * (hg_phase(cos2, 0.93) * 0.045);
+        let sun1_disc = vec3<f32>(10.5, 5.4, 1.5) * pow(max(cos1, 1e-5), 480.0);
+        let sun2_core = smoothstep(0.99975, 0.99994, cos2) * vec3<f32>(3.2, 5.8, 10.5);
+        let sun2_corona = vec3<f32>(0.90, 1.85, 3.8) * (pow(max(cos2, 1e-5), 1800.0) * 0.65)
+                        + vec3<f32>(0.35, 0.85, 2.2) * (pow(max(cos2, 1e-5), 180.0) * 0.14);
+        sky = sky + mie2 + sun1_disc + sun2_core + sun2_corona;
+    } else {
+        let broad_cool = vec3<f32>(0.06, 0.14, 0.32) * pow(max(cos2 * 0.5 + 0.5, 0.0), 2.5) * 0.20;
+        sky = sky + broad_cool;
+    }
 
     // Windswept multi-octave backlit storm cloud layer for rd.y > 0.008
     if (rd.y > 0.008) {
@@ -149,13 +169,48 @@ fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>) -> ve
         let c_dens = c_base * 0.72 + c_fine * 0.28;
         let cloud_mask = smoothstep(0.36, 0.80, c_dens) * smoothstep(0.008, 0.14, rd.y);
         let storm_base = vec3<f32>(0.007, 0.011, 0.025);
-        let rim_gold = vec3<f32>(1.10, 0.45, 0.14) * (0.18 + 0.82 * pow(max(cos1, 1e-5), 3.0));
-        let rim_blue = vec3<f32>(0.12, 0.28, 0.58) * pow(max(cos2, 1e-5), 3.0);
+        let rim_scale = select(0.55, 1.0, include_discs);
+        let rim_gold = vec3<f32>(1.10, 0.45, 0.14) * (0.18 + 0.82 * pow(max(cos1, 1e-5), 3.0)) * rim_scale;
+        let rim_blue = vec3<f32>(0.12, 0.28, 0.58) * pow(max(cos2, 1e-5), 3.0) * rim_scale;
         let cloud_col = mix(storm_base + rim_blue * 0.22, rim_gold, smoothstep(0.76, 0.34, c_dens) * 0.55);
         sky = mix(sky, cloud_col, cloud_mask * 0.90);
     }
 
+    // 8-step radial crepuscular god rays through cloud gaps toward sun1_dir
+    if (include_discs && cos1 > 0.25) {
+        let jitter = hash21(rd.xy * 1024.0 + vec2<f32>(u.time * 0.1, rd.z * 313.0));
+        var shaft_acc = 0.0;
+        for (var s: i32 = 0; s < 8; s = s + 1) {
+            let frac = (f32(s) + 0.25 + 0.5 * jitter) / 8.0;
+            let sample_dir = safe_normalize(mix(rd, sun1_dir, frac * 0.72));
+            let occ = cloud_density_at(sample_dir);
+            shaft_acc = shaft_acc + (1.0 - occ) * (1.0 - frac * 0.55);
+        }
+        let shaft = (shaft_acc / 8.0) * pow(max(cos1, 0.0), 3.2) * smoothstep(0.45, -0.02, rd.y);
+        sky = sky + vec3<f32>(1.0, 0.52, 0.16) * (shaft * 0.20);
+    }
+
     return sky;
+}
+
+// 5-step soft wave heightfield self-shadowing toward light_dir
+fn ocean_shadow(pos: vec3<f32>, light_dir: vec3<f32>, dist: f32) -> f32 {
+    if (dist > 180.0) {
+        return 1.0;
+    }
+    var min_occ = 1.0;
+    var step_t = 1.6;
+    for (var i: i32 = 0; i < 5; i = i + 1) {
+        let sp = pos + light_dir * step_t;
+        let amp = smoothstep(380.0, 140.0, dist + step_t);
+        let wh = wave_height_base(sp.xz) * amp;
+        let clearance = sp.y - wh;
+        let occ = clamp(0.5 + 0.5 * (clearance / max(0.32 * step_t, 0.25)), 0.0, 1.0);
+        min_occ = min(min_occ, occ);
+        step_t = step_t * 1.85;
+    }
+    let dist_fade = smoothstep(180.0, 95.0, dist);
+    return mix(1.0, mix(0.15, 1.0, smoothstep(0.0, 1.0, min_occ)), dist_fade);
 }
 
 // --- GGX Ocean Specular Glint ---
@@ -170,17 +225,18 @@ fn eval_ocean_ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, sun_
     let n_dot_h = max(dot(n, h), 0.0);
     let v_dot_h = max(dot(v, h), 0.0);
 
-    let a = roughness * roughness;
+    let a = max(roughness * roughness, 1e-4);
     let a2 = a * a;
     let denom = (n_dot_h * n_dot_h) * (a2 - 1.0) + 1.0;
-    let d = a2 / max(PI * denom * denom, 1e-5);
+    let d = a2 / max(PI * denom * denom, 1e-14);
 
     let r = roughness + 1.0;
     let k = (r * r) / 8.0;
     let g = (n_dot_v / max(n_dot_v * (1.0 - k) + k, 1e-5)) * (n_dot_l / max(n_dot_l * (1.0 - k) + k, 1e-5));
     let f = 0.02 + 0.98 * pow(max(1.0 - v_dot_h, 1e-5), 5.0);
 
-    let spec = min((d * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4), 12.0);
+    let raw_spec = (d * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    let spec = raw_spec / (1.0 + raw_spec * 0.04);
     return sun_col * (spec * n_dot_l);
 }
 
@@ -198,11 +254,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Twin suns: low ~8 deg warm golden primary sun + cool cerulean companion star
     let sun1_dir = safe_normalize(vec3<f32>(0.30, 0.142, 0.943));
-    let sun1_col = vec3<f32>(11.5, 5.4, 1.5);
+    let sun1_col = vec3<f32>(10.5, 5.0, 1.4);
     let sun2_dir = safe_normalize(vec3<f32>(-0.52, 0.235, 0.821));
-    let sun2_col = vec3<f32>(1.6, 3.8, 7.6);
+    let sun2_col = vec3<f32>(0.85, 1.35, 2.8);
 
-    var col = sky_atmosphere(rd, sun1_dir, sun2_dir);
+    var col = sky_atmosphere(rd, sun1_dir, sun2_dir, true);
 
     // Intersect camera ray with ocean heightfield (y <= H_MAX)
     var hit = false;
@@ -264,33 +320,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let nor = select(calc_ocean_normal(hit_pos.xz, hit_t), vec3<f32>(0.0, 1.0, 0.0), flat_horizon);
             let view_dir = -rd;
 
-            // Schlick Fresnel (F0 = 0.02 for water)
+            // Schlick Fresnel (F0 = 0.02 for water, boosted grazing wrap)
             let n_dot_v = clamp(dot(nor, view_dir), 0.0, 1.0);
-            let fresnel = 0.02 + 0.98 * pow(max(1.0 - n_dot_v, 1e-5), 5.0);
+            let fresnel = 0.02 + 0.98 * pow(max(1.0 - n_dot_v, 1e-5), 4.2);
+
+            // Wave heightfield self-shadowing toward primary sun
+            let sun1_shadow = select(ocean_shadow(hit_pos, sun1_dir, hit_t), 1.0, flat_horizon);
 
             // Reflected sky + storm clouds
             var refl_dir = reflect(-view_dir, nor);
             refl_dir.y = max(refl_dir.y, 0.015);
-            let refl_sky = sky_atmosphere(safe_normalize(refl_dir), sun1_dir, sun2_dir);
+            let refl_sky = sky_atmosphere(safe_normalize(refl_dir), sun1_dir, sun2_dir, false);
 
-            // Distance-broadened GGX roughness acts as temporal glint anti-aliasing
-            let glint_rough = mix(0.11, 0.34, clamp(hit_t / 120.0, 0.0, 1.0));
-            let spec1 = eval_ocean_ggx(nor, view_dir, sun1_dir, glint_rough, sun1_col);
-            let spec2 = eval_ocean_ggx(nor, view_dir, sun2_dir, glint_rough * 1.45, sun2_col);
+            // Distance-broadened GGX roughness: punchy golden shimmer path (sun1) + tight cerulean glints (sun2)
+            let dist_t = clamp(hit_t / 120.0, 0.0, 1.0);
+            let spec1_core = eval_ocean_ggx(nor, view_dir, sun1_dir, mix(0.025, 0.14, dist_t), sun1_col * 3.5);
+            let spec1_trail = eval_ocean_ggx(nor, view_dir, sun1_dir, mix(0.11, 0.34, dist_t), sun1_col * 1.4);
+            let spec1 = (spec1_core + spec1_trail) * sun1_shadow;
+            let spec2 = eval_ocean_ggx(nor, view_dir, sun2_dir, mix(0.014, 0.09, dist_t), sun2_col);
 
-            // Deep slate-obsidian navy troughs + translucent emerald/cyan-teal SSS strictly through thin upper crests
+            // Deep slate-obsidian navy troughs + translucent emerald/cyan-teal SSS strictly through thin backlit peaks
             let h_norm = clamp((hit_pos.y + 0.2) / 2.6, 0.0, 1.0);
             let slope = clamp(1.0 - nor.y, 0.0, 1.0);
-            let deep_water = vec3<f32>(0.0012, 0.0045, 0.011);
+            let deep_water = vec3<f32>(0.0007, 0.0028, 0.0075);
             let back_sun = pow(max(clamp(dot(view_dir, -(sun1_dir + nor * 0.35)), 0.0, 1.0), 1e-5), 3.0);
             let sss_crest = vec3<f32>(0.02, 0.44, 0.48)
-                * (back_sun * 2.4 + 0.24)
-                * pow(max(h_norm, 1e-4), 2.15)
+                * (back_sun * sun1_shadow * 2.8 + 0.14)
+                * pow(max(h_norm, 1e-4), 2.65)
                 * (0.35 + 0.65 * slope);
-            let scatter_rim = vec3<f32>(0.005, 0.04, 0.07) * (0.35 + 0.65 * max(dot(nor, sun2_dir), 0.0));
+            let scatter_rim = vec3<f32>(0.004, 0.032, 0.058) * (0.25 + 0.75 * max(dot(nor, sun2_dir), 0.0));
             let refracted = deep_water + sss_crest + scatter_rim;
 
-            var water_col = mix(refracted, refl_sky * 0.54, fresnel) + spec1 + spec2;
+            var water_col = mix(refracted, refl_sky * 0.64, fresnel) + spec1 + spec2;
 
             // Subtle lacy sea foam on steep storm wave crests (distance-faded)
             let foam_fade = smoothstep(135.0, 22.0, hit_t);
@@ -305,7 +366,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Seamless Beer-Lambert sea-spray mist dissolving directly into the exact horizon sky color
             let mist_ext = vec3<f32>(0.0072, 0.0082, 0.0095);
             let mist_trans = exp(-mist_ext * (hit_t * exp(-max(hit_pos.y, 0.0) * 0.055)));
-            let horizon_sky = sky_atmosphere(safe_normalize(vec3<f32>(rd.x, 0.002, rd.z)), sun1_dir, sun2_dir);
+            let horizon_sky = sky_atmosphere(safe_normalize(vec3<f32>(rd.x, 0.002, rd.z)), sun1_dir, sun2_dir, false);
             col = water_col * mist_trans + horizon_sky * (vec3<f32>(1.0) - mist_trans);
         }
     }

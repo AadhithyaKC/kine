@@ -1,3 +1,9 @@
+use std::path::{Path, PathBuf};
+
+use crate::audio::AudioTrack;
+use crate::compositor::CompositeLayer;
+use crate::media::resolve_media_path;
+
 #[derive(Clone, Debug)]
 pub enum EaseKind {
     Linear,
@@ -156,6 +162,7 @@ pub struct CompConfig {
     pub bg: String,
     pub tonemap: u32, // 0=none, 1=aces, 2=reinhard, 3=agx
     pub exposure: f32,
+    pub exposure_ev: f32,
     pub linear_color: bool,
     pub seed: i64,
     pub bit_depth: u8, // 8 or 10
@@ -175,6 +182,7 @@ impl Default for CompConfig {
             bg: "#020308".to_string(),
             tonemap: 1,
             exposure: 1.25,
+            exposure_ev: 0.0,
             linear_color: false,
             seed: 0,
             bit_depth: 8,
@@ -373,18 +381,56 @@ pub struct SvgLayerMeta {
 }
 
 #[derive(Clone, Debug)]
+pub struct AudioConfig {
+    pub path: String,
+    pub resolved_path: Option<PathBuf>,
+    pub offset: f64,
+    pub volume: f32,
+}
+
+#[derive(Clone, Debug)]
 pub struct Scene {
     pub base_dir: String,
     pub comp: CompConfig,
     pub black_hole: Option<BlackHoleConfig>,
     pub camera: Option<CameraConfig>,
     pub post_fx: PostFxConfig,
+    pub audio: Option<AudioConfig>,
+    pub audio_track: Option<AudioTrack>,
     pub text_layers: Vec<TextLayerMeta>,
     pub svg_layers: Vec<SvgLayerMeta>,
+    pub composite_layers: Vec<CompositeLayer>,
     pub particles: Option<ParticlesConfig>,
 }
 
 impl Scene {
+    pub fn resolve_and_load_audio(&mut self) -> Result<(), String> {
+        let Some(ref mut acfg) = self.audio else {
+            return Ok(());
+        };
+        let resolved = resolve_media_path(Path::new(&self.base_dir), &acfg.path)?;
+        acfg.resolved_path = Some(resolved.clone());
+        if self.audio_track.is_none() {
+            self.audio_track = Some(AudioTrack::load(&resolved)?);
+        }
+        Ok(())
+    }
+
+    pub fn validate_and_load_media(&mut self) -> Result<(), String> {
+        self.resolve_and_load_audio()?;
+        let base = Path::new(&self.base_dir);
+        for cl in &self.composite_layers {
+            match &cl.layer {
+                crate::compositor::Layer::Image { path, .. }
+                | crate::compositor::Layer::Video { path, .. } => {
+                    let _ = resolve_media_path(base, path)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn default_gargantua(w: u32, h: u32, fps: f32, dur: f32) -> Self {
         Self {
             base_dir: ".".to_string(),
@@ -397,6 +443,7 @@ impl Scene {
                 bg: "#020308".to_string(),
                 tonemap: 1,
                 exposure: 1.25,
+                exposure_ev: 0.0,
                 linear_color: false,
                 seed: 0,
                 bit_depth: 8,
@@ -437,8 +484,11 @@ impl Scene {
                 }),
                 lut: None,
             },
+            audio: None,
+            audio_track: None,
             text_layers: Vec::new(),
             svg_layers: Vec::new(),
+            composite_layers: Vec::new(),
             particles: None,
         }
     }
@@ -455,6 +505,7 @@ impl Scene {
                 bg: "#05070d".to_string(),
                 tonemap: 3,
                 exposure: 1.25,
+                exposure_ev: 0.0,
                 linear_color: false,
                 seed: 0,
                 bit_depth: 8,
@@ -486,8 +537,11 @@ impl Scene {
                 film_grain: None,
                 lut: None,
             },
+            audio: None,
+            audio_track: None,
             text_layers: Vec::new(),
             svg_layers: Vec::new(),
+            composite_layers: Vec::new(),
             particles: None,
         }
     }
@@ -504,6 +558,7 @@ impl Scene {
                 bg: "#040810".to_string(),
                 tonemap: 3,
                 exposure: 1.25,
+                exposure_ev: 0.0,
                 linear_color: false,
                 seed: 0,
                 bit_depth: 8,
@@ -535,8 +590,11 @@ impl Scene {
                 film_grain: None,
                 lut: None,
             },
+            audio: None,
+            audio_track: None,
             text_layers: Vec::new(),
             svg_layers: Vec::new(),
+            composite_layers: Vec::new(),
             particles: None,
         }
     }

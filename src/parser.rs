@@ -1,10 +1,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::anim::{Curve, Easing, Keyframe as AnimKeyframe, KeyframeTrack, Spring};
+use crate::audio::{AudioSource, ReactiveBinding, ReactiveMode, ReactiveProp};
+use crate::compositor::{
+    parse_anchor_pair, BlendMode, CompositeLayer, CompositeSpace, FitMode, Layer, MatteMode,
+    TextAlign,
+};
 use crate::scene::{
-    parse_hex_rgba_f32, AnamorphicFlareConfig, BlackHoleConfig, CameraConfig, CompConfig, EaseKind,
-    FilmGrainConfig, HdrBloomConfig, Keyframe, LutConfig, ParticlesConfig, PostFxConfig,
-    ScalarTrack, Scene, SvgLayerMeta, TextLayerMeta, VignetteConfig,
+    parse_hex_rgba_f32, AnamorphicFlareConfig, AudioConfig, BlackHoleConfig, CameraConfig,
+    CompConfig, EaseKind, FilmGrainConfig, HdrBloomConfig, Keyframe, LutConfig, ParticlesConfig,
+    PostFxConfig, ScalarTrack, Scene, ShaderScene, SvgLayerMeta, TextLayerMeta, VignetteConfig,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -511,13 +517,171 @@ impl Parser {
         ScalarTrack::static_val(1.0)
     }
 
+    fn parse_anim_scalar_track(&self, m: &CallExpr) -> KeyframeTrack<f32> {
+        if let Some(Expr::List(items)) = m.kwargs.get("keys") {
+            let mut keys = Vec::new();
+            for it in items {
+                if let Expr::Tuple(elems) = it {
+                    if elems.len() >= 2 {
+                        let t = expr_to_f32(&elems[0]).unwrap_or(0.0);
+                        let v = expr_to_f32(&elems[1]).unwrap_or(0.0);
+                        let curve = elems.get(2).map(curve_from_expr).unwrap_or_default();
+                        keys.push(AnimKeyframe { t, value: v, curve });
+                    }
+                }
+            }
+            if !keys.is_empty() {
+                return KeyframeTrack::from_keys(keys);
+            }
+        }
+        let curve = m
+            .kwargs
+            .get("curve")
+            .or_else(|| m.kwargs.get("ease"))
+            .or_else(|| m.kwargs.get("spring"))
+            .map(curve_from_expr)
+            .or_else(|| m.args.iter().find_map(|a| match a {
+                Expr::Call(c) if c.name == "spring" || c.name == "cubic_bezier" => Some(curve_from_expr(a)),
+                _ => None,
+            }))
+            .unwrap_or_default();
+
+        let (t0, t1) = match m.kwargs.get("t") {
+            Some(Expr::Range(r0, r1)) => (
+                expr_to_f32(r0).unwrap_or(0.0),
+                expr_to_f32(r1).unwrap_or(self.comp_dur),
+            ),
+            Some(v) => {
+                let s = expr_to_f32(v).unwrap_or(0.0);
+                (s, (s + 1.5).max(self.comp_dur))
+            }
+            None => (0.0, self.comp_dur),
+        };
+
+        if let Some((a, b)) = m.args.iter().find_map(|e| {
+            if let Expr::Transition(a, b) = e {
+                Some((a, b))
+            } else {
+                None
+            }
+        }) {
+            return KeyframeTrack::from_keys(vec![
+                AnimKeyframe {
+                    t: t0,
+                    value: expr_to_f32(a).unwrap_or(0.0),
+                    curve,
+                },
+                AnimKeyframe {
+                    t: t1.max(t0 + 1e-4),
+                    value: expr_to_f32(b).unwrap_or(0.0),
+                    curve: Curve::Ease(Easing::Linear),
+                },
+            ]);
+        }
+        if let (Some(va), Some(vb)) = (
+            m.kwargs.get("from").and_then(expr_to_f32),
+            m.kwargs.get("to").and_then(expr_to_f32),
+        ) {
+            return KeyframeTrack::from_keys(vec![
+                AnimKeyframe { t: t0, value: va, curve },
+                AnimKeyframe {
+                    t: t1.max(t0 + 1e-4),
+                    value: vb,
+                    curve: Curve::Ease(Easing::Linear),
+                },
+            ]);
+        }
+        if let Some(v) = m.args.first().and_then(expr_to_f32) {
+            return KeyframeTrack::static_val(v);
+        }
+        KeyframeTrack::static_val(1.0)
+    }
+
+    fn parse_anim_vec2_track(&self, m: &CallExpr) -> Option<KeyframeTrack<[f32; 2]>> {
+        if let Some(Expr::List(items)) = m.kwargs.get("keys") {
+            let mut keys = Vec::new();
+            for it in items {
+                if let Expr::Tuple(elems) = it {
+                    if elems.len() >= 2 {
+                        if let Some(v) = expr_to_vec2(&elems[1]) {
+                            let t = expr_to_f32(&elems[0]).unwrap_or(0.0);
+                            let curve = elems.get(2).map(curve_from_expr).unwrap_or_default();
+                            keys.push(AnimKeyframe { t, value: v, curve });
+                        }
+                    }
+                }
+            }
+            if !keys.is_empty() {
+                return Some(KeyframeTrack::from_keys(keys));
+            }
+        }
+        let curve = m
+            .kwargs
+            .get("curve")
+            .or_else(|| m.kwargs.get("ease"))
+            .or_else(|| m.kwargs.get("spring"))
+            .map(curve_from_expr)
+            .or_else(|| m.args.iter().find_map(|a| match a {
+                Expr::Call(c) if c.name == "spring" || c.name == "cubic_bezier" => Some(curve_from_expr(a)),
+                _ => None,
+            }))
+            .unwrap_or_default();
+        let (t0, t1) = match m.kwargs.get("t") {
+            Some(Expr::Range(r0, r1)) => (
+                expr_to_f32(r0).unwrap_or(0.0),
+                expr_to_f32(r1).unwrap_or(self.comp_dur),
+            ),
+            Some(v) => {
+                let s = expr_to_f32(v).unwrap_or(0.0);
+                (s, (s + 1.5).max(self.comp_dur))
+            }
+            None => (0.0, self.comp_dur),
+        };
+        if let Some((a, b)) = m.args.iter().find_map(|e| {
+            if let Expr::Transition(a, b) = e {
+                Some((a, b))
+            } else {
+                None
+            }
+        }) {
+            if let (Some(va), Some(vb)) = (expr_to_vec2(a), expr_to_vec2(b)) {
+                return Some(KeyframeTrack::from_keys(vec![
+                    AnimKeyframe { t: t0, value: va, curve },
+                    AnimKeyframe {
+                        t: t1.max(t0 + 1e-4),
+                        value: vb,
+                        curve: Curve::Ease(Easing::Linear),
+                    },
+                ]));
+            }
+        }
+        if let (Some(va), Some(vb)) = (
+            m.kwargs.get("from").and_then(expr_to_vec2),
+            m.kwargs.get("to").and_then(expr_to_vec2),
+        ) {
+            return Some(KeyframeTrack::from_keys(vec![
+                AnimKeyframe { t: t0, value: va, curve },
+                AnimKeyframe {
+                    t: t1.max(t0 + 1e-4),
+                    value: vb,
+                    curve: Curve::Ease(Easing::Linear),
+                },
+            ]));
+        }
+        None
+    }
+
     fn parse_scene(&mut self, base_dir: &str) -> Result<Scene, String> {
         let mut comp: Option<CompConfig> = None;
+        let mut top_exposure_ev: Option<f32> = None;
         let mut black_hole: Option<BlackHoleConfig> = None;
         let mut camera: Option<CameraConfig> = None;
         let mut post_fx = PostFxConfig::default();
+        let mut audio: Option<AudioConfig> = None;
         let mut text_layers = Vec::new();
         let mut svg_layers = Vec::new();
+        let mut composite_layers: Vec<CompositeLayer> = Vec::new();
+        let mut uses_compositor = false;
         let mut particles: Option<ParticlesConfig> = None;
 
         while self.peek(0).kind != TokKind::Eof {
@@ -536,9 +700,53 @@ impl Parser {
                     let call = self.parse_call()?;
                     particles = Some(parse_particles_call(&call));
                 }
+                TokKind::Ident(kw) if kw == "audio" => {
+                    let call = self.parse_call()?;
+                    let path = call
+                        .kwargs
+                        .get("path")
+                        .or_else(|| call.kwargs.get("src"))
+                        .or_else(|| call.args.first())
+                        .map(expr_to_string)
+                        .unwrap_or_default();
+                    let offset = call
+                        .kwargs
+                        .get("offset")
+                        .and_then(expr_to_f32)
+                        .unwrap_or(0.0) as f64;
+                    let volume = call
+                        .kwargs
+                        .get("volume")
+                        .or_else(|| call.kwargs.get("gain"))
+                        .and_then(expr_to_f32)
+                        .unwrap_or(1.0)
+                        .max(0.0);
+                    if !path.is_empty() {
+                        audio = Some(AudioConfig {
+                            path,
+                            resolved_path: None,
+                            offset,
+                            volume,
+                        });
+                    }
+                }
                 TokKind::Ident(kw) if kw == "camera" => {
                     let call = self.parse_call()?;
                     camera = Some(self.parse_camera_call(&call));
+                }
+                TokKind::Ident(kw) if kw == "exposure" => {
+                    let call = self.parse_call()?;
+                    if let Some(ev) = call
+                        .kwargs
+                        .get("ev")
+                        .or_else(|| call.args.first())
+                        .and_then(expr_to_f32)
+                    {
+                        top_exposure_ev = Some(ev);
+                        if let Some(ref mut c) = comp {
+                            c.exposure_ev = ev;
+                        }
+                    }
                 }
                 TokKind::Ident(kw) if kw == "comp" => {
                     let call = self.parse_call()?;
@@ -568,6 +776,9 @@ impl Parser {
                     }
                     if let Some(v) = call.kwargs.get("exposure").and_then(expr_to_f32) {
                         cfg.exposure = v;
+                    }
+                    if let Some(v) = call.kwargs.get("exposure_ev").and_then(expr_to_f32) {
+                        cfg.exposure_ev = v;
                     }
                     if let Some(Expr::Bool(b)) = call.kwargs.get("linear_color") {
                         cfg.linear_color = *b;
@@ -606,14 +817,103 @@ impl Parser {
                         .map(expr_to_string)
                         .unwrap_or_else(|| "layer".to_string());
                     let mut mods = Vec::new();
-                    while self.peek(0).kind == TokKind::Pipe {
+                    if self.peek(0).kind == TokKind::LBrace {
+                        uses_compositor = true;
                         self.adv();
-                        mods.push(self.parse_call()?);
+                        while self.peek(0).kind != TokKind::RBrace && self.peek(0).kind != TokKind::Eof {
+                            if self.peek(0).kind == TokKind::Pipe || self.peek(0).kind == TokKind::Comma {
+                                self.adv();
+                                continue;
+                            }
+                            mods.push(self.parse_call()?);
+                        }
+                        self.expect(TokKind::RBrace, "Expected '}'")?;
+                    } else {
+                        while self.peek(0).kind == TokKind::Pipe {
+                            self.adv();
+                            mods.push(self.parse_call()?);
+                        }
                     }
                     let mut text_meta: Option<TextLayerMeta> = None;
                     let mut svg_meta: Option<SvgLayerMeta> = None;
+                    let mut comp_layer: Option<CompositeLayer> = None;
                     for m in &mods {
                         match m.name.as_str() {
+                            "shader" | "monolith" | "ocean" => {
+                                uses_compositor = true;
+                                let sc_name = if m.name == "monolith" {
+                                    "monolith".to_string()
+                                } else if m.name == "ocean" {
+                                    "ocean".to_string()
+                                } else {
+                                    m.kwargs
+                                        .get("scene")
+                                        .or_else(|| m.args.first())
+                                        .map(expr_to_string)
+                                        .unwrap_or_else(|| "black-hole".to_string())
+                                };
+                                let sh = match sc_name.trim().to_ascii_lowercase().as_str() {
+                                    "monolith" => ShaderScene::Monolith,
+                                    "ocean" => ShaderScene::Ocean,
+                                    _ => ShaderScene::BlackHole,
+                                };
+                                if let Some(ref mut c) = comp {
+                                    c.shader_scene = sh;
+                                }
+                                comp_layer = Some(CompositeLayer::new(
+                                    layer_id.clone(),
+                                    Layer::Shader { scene: sh },
+                                ));
+                            }
+                            "rect" => {
+                                uses_compositor = true;
+                                let width = m
+                                    .kwargs
+                                    .get("width")
+                                    .or_else(|| m.kwargs.get("w"))
+                                    .or_else(|| m.args.first())
+                                    .and_then(expr_to_f32)
+                                    .unwrap_or(200.0);
+                                let height = m
+                                    .kwargs
+                                    .get("height")
+                                    .or_else(|| m.kwargs.get("h"))
+                                    .or_else(|| m.args.get(1))
+                                    .and_then(expr_to_f32)
+                                    .unwrap_or(100.0);
+                                let radius = m.kwargs.get("radius").and_then(expr_to_f32).unwrap_or(0.0);
+                                let fill_rgba = m
+                                    .kwargs
+                                    .get("fill")
+                                    .or_else(|| m.kwargs.get("fill_rgba"))
+                                    .map(|e| parse_color_expr(e, [1.0, 1.0, 1.0, 1.0]))
+                                    .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                                let stroke_rgba = m
+                                    .kwargs
+                                    .get("stroke")
+                                    .or_else(|| m.kwargs.get("stroke_rgba"))
+                                    .map(|e| parse_color_expr(e, [1.0, 1.0, 1.0, 1.0]))
+                                    .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                                let stroke_width = m.kwargs.get("stroke_width").and_then(expr_to_f32).unwrap_or(0.0);
+                                let mut cl = CompositeLayer::new(
+                                    layer_id.clone(),
+                                    Layer::Rect {
+                                        width,
+                                        height,
+                                        radius,
+                                        fill_rgba,
+                                        stroke_rgba,
+                                        stroke_width,
+                                    },
+                                );
+                                if let Some(h) = m.kwargs.get("hdr").or_else(|| m.kwargs.get("hdr_gain")).and_then(expr_to_f32) {
+                                    cl.hdr_gain = h;
+                                }
+                                if let Some(sp) = m.kwargs.get("space") {
+                                    cl.space = CompositeSpace::from_str(&expr_to_string(sp));
+                                }
+                                comp_layer = Some(cl);
+                            }
                             "black_hole" => {
                                 let mut bh = BlackHoleConfig::default();
                                 if let Some(v) = m.kwargs.get("w").or(m.args.first()).and_then(expr_to_f32) {
@@ -758,8 +1058,8 @@ impl Parser {
                                 camera = Some(self.parse_camera_call(m));
                             }
                             "text" => {
-                                let text_str = m.args.first().map(expr_to_string).unwrap_or_default();
-                                let size = m.kwargs.get("size").and_then(expr_to_f32).unwrap_or(72.0);
+                                let text_str = m.args.first().or_else(|| m.kwargs.get("content")).map(expr_to_string).unwrap_or_default();
+                                let size = m.kwargs.get("size").or_else(|| m.kwargs.get("font_size")).and_then(expr_to_f32).unwrap_or(72.0);
                                 let color = m
                                     .kwargs
                                     .get("color")
@@ -778,6 +1078,7 @@ impl Parser {
                                 let letter_spacing = m
                                     .kwargs
                                     .get("letter_spacing")
+                                    .or_else(|| m.kwargs.get("tracking"))
                                     .and_then(expr_to_f32)
                                     .unwrap_or(0.0);
                                 let line_height = m
@@ -786,6 +1087,39 @@ impl Parser {
                                     .and_then(expr_to_f32)
                                     .unwrap_or(1.2);
                                 let max_width = m.kwargs.get("max_width").and_then(expr_to_f32);
+                                let color_rgba = m
+                                    .kwargs
+                                    .get("color_rgba")
+                                    .or_else(|| m.kwargs.get("color"))
+                                    .map(|e| parse_color_expr(e, [1.0, 1.0, 1.0, 1.0]))
+                                    .unwrap_or_else(|| parse_hex_rgba_f32(&color));
+                                let hdr_gain = m
+                                    .kwargs
+                                    .get("hdr")
+                                    .or_else(|| m.kwargs.get("hdr_gain"))
+                                    .and_then(expr_to_f32)
+                                    .unwrap_or(1.0);
+                                if hdr_gain != 1.0 {
+                                    uses_compositor = true;
+                                }
+                                let mut cl = CompositeLayer::new(
+                                    layer_id.clone(),
+                                    Layer::Text {
+                                        content: text_str.clone(),
+                                        font_size: size,
+                                        color_rgba,
+                                        tracking: letter_spacing,
+                                        line_height,
+                                        align: TextAlign::from_str(&align),
+                                    },
+                                );
+                                cl.font = font.clone();
+                                cl.max_width = max_width;
+                                cl.hdr_gain = hdr_gain;
+                                if let Some(sp) = m.kwargs.get("space") {
+                                    cl.space = CompositeSpace::from_str(&expr_to_string(sp));
+                                }
+                                comp_layer = Some(cl);
                                 text_meta = Some(TextLayerMeta {
                                     id: layer_id.clone(),
                                     text: text_str,
@@ -809,13 +1143,45 @@ impl Parser {
                             "svg" => {
                                 let src = m
                                     .kwargs
-                                    .get("src")
+                                    .get("path")
+                                    .or_else(|| m.kwargs.get("inline"))
+                                    .or_else(|| m.kwargs.get("src"))
                                     .or_else(|| m.args.first())
                                     .map(expr_to_string)
                                     .unwrap_or_default();
                                 let scale = m.kwargs.get("scale").and_then(expr_to_f32).unwrap_or(1.0);
                                 let stroke_color = m.kwargs.get("stroke_color").map(expr_to_string);
                                 let fill_color = m.kwargs.get("fill_color").map(expr_to_string);
+                                let req_w = m.kwargs.get("width").or_else(|| m.kwargs.get("w")).and_then(expr_to_f32);
+                                let req_h = m.kwargs.get("height").or_else(|| m.kwargs.get("h")).and_then(expr_to_f32);
+                                let color_override = m
+                                    .kwargs
+                                    .get("color_override")
+                                    .or_else(|| m.kwargs.get("color"))
+                                    .map(|e| parse_color_expr(e, [1.0, 1.0, 1.0, 1.0]));
+                                if m.kwargs.contains_key("path")
+                                    || m.kwargs.contains_key("inline")
+                                    || m.kwargs.contains_key("color_override")
+                                    || src.trim_start().starts_with('<')
+                                {
+                                    uses_compositor = true;
+                                }
+                                let mut cl = CompositeLayer::new(
+                                    layer_id.clone(),
+                                    Layer::Svg {
+                                        path: src.clone(),
+                                        width: req_w,
+                                        height: req_h,
+                                        color_override,
+                                    },
+                                );
+                                if let Some(h) = m.kwargs.get("hdr").or_else(|| m.kwargs.get("hdr_gain")).and_then(expr_to_f32) {
+                                    cl.hdr_gain = h;
+                                }
+                                if let Some(sp) = m.kwargs.get("space") {
+                                    cl.space = CompositeSpace::from_str(&expr_to_string(sp));
+                                }
+                                comp_layer = Some(cl);
                                 svg_meta = Some(SvgLayerMeta {
                                     id: layer_id.clone(),
                                     src,
@@ -833,89 +1199,501 @@ impl Parser {
                                     trim_offset: ScalarTrack::static_val(0.0),
                                 });
                             }
+                            "image" => {
+                                uses_compositor = true;
+                                let path = m
+                                    .kwargs
+                                    .get("path")
+                                    .or_else(|| m.kwargs.get("src"))
+                                    .or_else(|| m.args.first())
+                                    .map(expr_to_string)
+                                    .unwrap_or_default();
+                                let req_w = m
+                                    .kwargs
+                                    .get("width")
+                                    .or_else(|| m.kwargs.get("w"))
+                                    .and_then(expr_to_f32);
+                                let req_h = m
+                                    .kwargs
+                                    .get("height")
+                                    .or_else(|| m.kwargs.get("h"))
+                                    .and_then(expr_to_f32);
+                                let fit = m
+                                    .kwargs
+                                    .get("fit")
+                                    .map(|e| FitMode::from_str(&expr_to_string(e)))
+                                    .unwrap_or(FitMode::Cover);
+                                let mut cl = CompositeLayer::new(
+                                    layer_id.clone(),
+                                    Layer::Image {
+                                        path,
+                                        width: req_w,
+                                        height: req_h,
+                                        fit,
+                                    },
+                                );
+                                if let Some(h) = m
+                                    .kwargs
+                                    .get("hdr")
+                                    .or_else(|| m.kwargs.get("hdr_gain"))
+                                    .and_then(expr_to_f32)
+                                {
+                                    cl.hdr_gain = h.max(0.0);
+                                }
+                                if let Some(sp) = m.kwargs.get("space") {
+                                    cl.space = CompositeSpace::from_str(&expr_to_string(sp));
+                                }
+                                comp_layer = Some(cl);
+                            }
+                            "video" => {
+                                uses_compositor = true;
+                                let path = m
+                                    .kwargs
+                                    .get("path")
+                                    .or_else(|| m.kwargs.get("src"))
+                                    .or_else(|| m.args.first())
+                                    .map(expr_to_string)
+                                    .unwrap_or_default();
+                                let start_time = m
+                                    .kwargs
+                                    .get("start")
+                                    .or_else(|| m.kwargs.get("start_time"))
+                                    .and_then(expr_to_f32)
+                                    .unwrap_or(0.0);
+                                let loop_playback = match m
+                                    .kwargs
+                                    .get("loop")
+                                    .or_else(|| m.kwargs.get("loop_playback"))
+                                {
+                                    Some(Expr::Bool(b)) => *b,
+                                    _ => false,
+                                };
+                                let req_w = m
+                                    .kwargs
+                                    .get("width")
+                                    .or_else(|| m.kwargs.get("w"))
+                                    .and_then(expr_to_f32);
+                                let req_h = m
+                                    .kwargs
+                                    .get("height")
+                                    .or_else(|| m.kwargs.get("h"))
+                                    .and_then(expr_to_f32);
+                                let fit = m
+                                    .kwargs
+                                    .get("fit")
+                                    .map(|e| FitMode::from_str(&expr_to_string(e)))
+                                    .unwrap_or(FitMode::Cover);
+                                let mut cl = CompositeLayer::new(
+                                    layer_id.clone(),
+                                    Layer::Video {
+                                        path,
+                                        start_time,
+                                        loop_playback,
+                                        width: req_w,
+                                        height: req_h,
+                                        fit,
+                                    },
+                                );
+                                if let Some(h) = m
+                                    .kwargs
+                                    .get("hdr")
+                                    .or_else(|| m.kwargs.get("hdr_gain"))
+                                    .and_then(expr_to_f32)
+                                {
+                                    cl.hdr_gain = h.max(0.0);
+                                }
+                                if let Some(sp) = m.kwargs.get("space") {
+                                    cl.space = CompositeSpace::from_str(&expr_to_string(sp));
+                                }
+                                comp_layer = Some(cl);
+                            }
+                            "reactive" => {
+                                uses_compositor = true;
+                                let prop_s = m
+                                    .kwargs
+                                    .get("prop")
+                                    .or_else(|| m.args.first())
+                                    .map(expr_to_string)
+                                    .unwrap_or_else(|| "scale".to_string());
+                                let prop = ReactiveProp::from_str(&prop_s)?;
+                                let src_s = m
+                                    .kwargs
+                                    .get("source")
+                                    .or_else(|| m.args.get(1))
+                                    .map(expr_to_string)
+                                    .unwrap_or_else(|| "rms".to_string());
+                                let source = AudioSource::from_str(&src_s)?;
+                                let min_v = m.kwargs.get("min").and_then(expr_to_f32).unwrap_or(1.0);
+                                let max_v = m.kwargs.get("max").and_then(expr_to_f32).unwrap_or(1.18);
+                                let smoothing = m
+                                    .kwargs
+                                    .get("smoothing")
+                                    .and_then(expr_to_f32)
+                                    .unwrap_or(0.15)
+                                    .max(0.0);
+                                let mode = match m.kwargs.get("mode") {
+                                    Some(e) => ReactiveMode::from_str(&expr_to_string(e))?,
+                                    None => ReactiveMode::default_for(prop),
+                                };
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.reactive.push(ReactiveBinding {
+                                        prop,
+                                        source,
+                                        min: min_v,
+                                        max: max_v,
+                                        smoothing,
+                                        mode,
+                                    });
+                                }
+                            }
                             "anchor" => {
                                 let anc = m.args.first().map(expr_to_string).unwrap_or_else(|| "center".to_string());
                                 if let Some(ref mut tm) = text_meta {
                                     tm.anchor = anc.clone();
                                 }
                                 if let Some(ref mut sm) = svg_meta {
-                                    sm.anchor = anc;
+                                    sm.anchor = anc.clone();
+                                }
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.anchor = m
+                                        .args
+                                        .first()
+                                        .and_then(expr_to_vec2)
+                                        .unwrap_or_else(|| parse_anchor_pair(&anc));
                                 }
                             }
-                            "pos" => {
-                                let px = m.args.first().or_else(|| m.kwargs.get("x")).and_then(expr_to_f32).unwrap_or(0.0);
-                                let py = m.args.get(1).or_else(|| m.kwargs.get("y")).and_then(expr_to_f32).unwrap_or(0.0);
-                                if let Some(ref mut tm) = text_meta {
-                                    tm.x = ScalarTrack::static_val(px);
-                                    tm.y = ScalarTrack::static_val(py);
+                            "blend" => {
+                                uses_compositor = true;
+                                let b = m.args.first().or_else(|| m.kwargs.get("mode")).map(expr_to_string).unwrap_or_else(|| "normal".to_string());
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.blend = BlendMode::from_str(&b);
                                 }
-                                if let Some(ref mut sm) = svg_meta {
-                                    sm.x = ScalarTrack::static_val(px);
-                                    sm.y = ScalarTrack::static_val(py);
+                            }
+                            "space" => {
+                                uses_compositor = true;
+                                let sp = m.args.first().or_else(|| m.kwargs.get("mode")).map(expr_to_string).unwrap_or_else(|| "display".to_string());
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.space = CompositeSpace::from_str(&sp);
+                                }
+                            }
+                            "matte" | "mask" => {
+                                uses_compositor = true;
+                                let target = m
+                                    .kwargs
+                                    .get("target")
+                                    .or_else(|| m.args.first())
+                                    .map(expr_to_string)
+                                    .unwrap_or_default();
+                                let mode_str = m
+                                    .kwargs
+                                    .get("mode")
+                                    .or_else(|| m.args.get(1))
+                                    .map(expr_to_string)
+                                    .unwrap_or_else(|| "alpha".to_string());
+                                if let Some(ref mut cl) = comp_layer {
+                                    if !target.is_empty() {
+                                        cl.matte = Some((target, MatteMode::from_str(&mode_str)));
+                                    }
+                                }
+                            }
+                            "visible" => {
+                                if let Some(ref mut cl) = comp_layer {
+                                    let vis = match m.args.first().or_else(|| m.kwargs.get("value")) {
+                                        Some(Expr::Bool(b)) => *b,
+                                        _ => true,
+                                    };
+                                    cl.visible = vis;
+                                    cl.visible_explicit = true;
+                                }
+                            }
+                            "hidden" | "guide" => {
+                                if let Some(ref mut cl) = comp_layer {
+                                    let hid = match m.args.first().or_else(|| m.kwargs.get("value")) {
+                                        Some(Expr::Bool(b)) => *b,
+                                        _ => true,
+                                    };
+                                    cl.visible = !hid;
+                                    cl.visible_explicit = true;
+                                }
+                            }
+                            "hdr" | "hdr_gain" => {
+                                uses_compositor = true;
+                                if let Some(v) = m.args.first().or_else(|| m.kwargs.get("gain")).and_then(expr_to_f32) {
+                                    if let Some(ref mut cl) = comp_layer {
+                                        cl.hdr_gain = v.max(0.0);
+                                    }
+                                }
+                            }
+                            "in_out" => {
+                                if let Some(ref mut cl) = comp_layer {
+                                    if let Some(s) = m.args.first().and_then(expr_to_f32) {
+                                        cl.in_time = s;
+                                    }
+                                    if let Some(e) = m.args.get(1).and_then(expr_to_f32) {
+                                        cl.out_time = Some(e);
+                                    }
+                                }
+                            }
+                            "pos" | "position" => {
+                                if let Some(v2) = self.parse_anim_vec2_track(m) {
+                                    uses_compositor = true;
+                                    if let Some(ref mut cl) = comp_layer {
+                                        cl.pos = Some(v2);
+                                    }
+                                } else {
+                                    let px = m.args.first().or_else(|| m.kwargs.get("x")).and_then(expr_to_f32).unwrap_or(0.0);
+                                    let py = m.args.get(1).or_else(|| m.kwargs.get("y")).and_then(expr_to_f32).unwrap_or(0.0);
+                                    if let Some(ref mut tm) = text_meta {
+                                        tm.x = ScalarTrack::static_val(px);
+                                        tm.y = ScalarTrack::static_val(py);
+                                    }
+                                    if let Some(ref mut sm) = svg_meta {
+                                        sm.x = ScalarTrack::static_val(px);
+                                        sm.y = ScalarTrack::static_val(py);
+                                    }
+                                    if let Some(ref mut cl) = comp_layer {
+                                        cl.pos = None;
+                                        cl.x = KeyframeTrack::static_val(px);
+                                        cl.y = KeyframeTrack::static_val(py);
+                                    }
                                 }
                             }
                             "x" => {
                                 let tr = self.parse_mod_scalar_track(m);
+                                let atr = self.parse_anim_scalar_track(m);
                                 if let Some(ref mut tm) = text_meta {
                                     tm.x = tr.clone();
                                 }
                                 if let Some(ref mut sm) = svg_meta {
                                     sm.x = tr;
                                 }
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.pos = None;
+                                    cl.x = atr;
+                                }
                             }
                             "y" => {
                                 let tr = self.parse_mod_scalar_track(m);
+                                let atr = self.parse_anim_scalar_track(m);
                                 if let Some(ref mut tm) = text_meta {
                                     tm.y = tr.clone();
                                 }
                                 if let Some(ref mut sm) = svg_meta {
                                     sm.y = tr;
                                 }
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.pos = None;
+                                    cl.y = atr;
+                                }
                             }
                             "scale" => {
-                                let tr = self.parse_mod_scalar_track(m);
-                                if let Some(ref mut tm) = text_meta {
-                                    tm.scale_x = tr.clone();
-                                    tm.scale_y = tr.clone();
-                                }
-                                if let Some(ref mut sm) = svg_meta {
-                                    sm.scale_x = tr.clone();
-                                    sm.scale_y = tr;
+                                if let Some(v2) = self.parse_anim_vec2_track(m) {
+                                    uses_compositor = true;
+                                    if let Some(ref mut cl) = comp_layer {
+                                        cl.scale_vec = Some(v2);
+                                    }
+                                } else {
+                                    let tr = self.parse_mod_scalar_track(m);
+                                    let atr = self.parse_anim_scalar_track(m);
+                                    if let Some(ref mut tm) = text_meta {
+                                        tm.scale_x = tr.clone();
+                                        tm.scale_y = tr.clone();
+                                    }
+                                    if let Some(ref mut sm) = svg_meta {
+                                        sm.scale_x = tr.clone();
+                                        sm.scale_y = tr;
+                                    }
+                                    if let Some(ref mut cl) = comp_layer {
+                                        cl.scale_vec = None;
+                                        cl.scale_x = atr.clone();
+                                        cl.scale_y = atr;
+                                    }
                                 }
                             }
                             "scale_x" => {
                                 let tr = self.parse_mod_scalar_track(m);
+                                let atr = self.parse_anim_scalar_track(m);
                                 if let Some(ref mut tm) = text_meta {
                                     tm.scale_x = tr.clone();
                                 }
                                 if let Some(ref mut sm) = svg_meta {
                                     sm.scale_x = tr;
                                 }
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.scale_x = atr;
+                                }
                             }
                             "scale_y" => {
                                 let tr = self.parse_mod_scalar_track(m);
+                                let atr = self.parse_anim_scalar_track(m);
                                 if let Some(ref mut tm) = text_meta {
                                     tm.scale_y = tr.clone();
                                 }
                                 if let Some(ref mut sm) = svg_meta {
                                     sm.scale_y = tr;
                                 }
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.scale_y = atr;
+                                }
+                            }
+                            "rotation" | "rot" => {
+                                uses_compositor = true;
+                                let atr = self.parse_anim_scalar_track(m);
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.rotation = atr;
+                                }
                             }
                             "opacity" => {
                                 let tr = self.parse_mod_scalar_track(m);
+                                let atr = self.parse_anim_scalar_track(m);
                                 if let Some(ref mut tm) = text_meta {
                                     tm.opacity = tr.clone();
                                 }
                                 if let Some(ref mut sm) = svg_meta {
                                     sm.opacity = tr;
                                 }
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.opacity = atr;
+                                }
+                            }
+                            "animate" => {
+                                uses_compositor = true;
+                                let prop = m
+                                    .kwargs
+                                    .get("prop")
+                                    .or_else(|| m.args.first())
+                                    .map(expr_to_string)
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                if let Some(ref mut cl) = comp_layer {
+                                    match prop.as_str() {
+                                        "pos" | "position" => {
+                                            if let Some(v2) = self.parse_anim_vec2_track(m) {
+                                                cl.pos = Some(v2);
+                                            }
+                                        }
+                                        "scale" => {
+                                            if let Some(v2) = self.parse_anim_vec2_track(m) {
+                                                cl.scale_vec = Some(v2);
+                                            } else {
+                                                let tr = self.parse_anim_scalar_track(m);
+                                                cl.scale_vec = None;
+                                                cl.scale_x = tr.clone();
+                                                cl.scale_y = tr;
+                                            }
+                                        }
+                                        "x" => {
+                                            cl.pos = None;
+                                            cl.x = self.parse_anim_scalar_track(m);
+                                        }
+                                        "y" => {
+                                            cl.pos = None;
+                                            cl.y = self.parse_anim_scalar_track(m);
+                                        }
+                                        "scale_x" => cl.scale_x = self.parse_anim_scalar_track(m),
+                                        "scale_y" => cl.scale_y = self.parse_anim_scalar_track(m),
+                                        "rotation" | "rot" => cl.rotation = self.parse_anim_scalar_track(m),
+                                        "opacity" => cl.opacity = self.parse_anim_scalar_track(m),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            "spring" => {
+                                uses_compositor = true;
+                                let prop = m
+                                    .kwargs
+                                    .get("prop")
+                                    .or_else(|| m.args.first())
+                                    .map(expr_to_string)
+                                    .unwrap_or_else(|| "y".to_string())
+                                    .to_ascii_lowercase();
+                                let stiffness = m.kwargs.get("stiffness").and_then(expr_to_f32).unwrap_or(180.0);
+                                let damping = m.kwargs.get("damping").and_then(expr_to_f32).unwrap_or(22.0);
+                                let mass = m.kwargs.get("mass").and_then(expr_to_f32).unwrap_or(1.0);
+                                let v0_init = m.kwargs.get("initial_velocity").and_then(expr_to_f32).unwrap_or(0.0);
+                                let sp = Spring::new(stiffness, damping, mass, v0_init);
+                                let t0 = match m.kwargs.get("t") {
+                                    Some(Expr::Range(r0, _)) => expr_to_f32(r0).unwrap_or(0.0),
+                                    Some(v) => expr_to_f32(v).unwrap_or(0.0),
+                                    None => 0.0,
+                                };
+                                let t1 = match m.kwargs.get("t") {
+                                    Some(Expr::Range(_, r1)) => expr_to_f32(r1).unwrap_or(t0 + 2.0),
+                                    _ => (t0 + 2.0).max(self.comp_dur),
+                                };
+                                if let Some(ref mut cl) = comp_layer {
+                                    if let (Some(va), Some(vb)) = (
+                                        m.kwargs.get("from").and_then(expr_to_vec2),
+                                        m.kwargs.get("to").and_then(expr_to_vec2),
+                                    ) {
+                                        let tr = KeyframeTrack::spring_to(va, vb, t0, t1, sp);
+                                        if prop == "scale" {
+                                            cl.scale_vec = Some(tr);
+                                        } else {
+                                            cl.pos = Some(tr);
+                                        }
+                                    } else {
+                                        let va = m.kwargs.get("from").and_then(expr_to_f32).unwrap_or(0.0);
+                                        let vb = m.kwargs.get("to").and_then(expr_to_f32).unwrap_or(1.0);
+                                        let tr = KeyframeTrack::spring_to(va, vb, t0, t1, sp);
+                                        match prop.as_str() {
+                                            "x" => {
+                                                cl.pos = None;
+                                                cl.x = tr;
+                                            }
+                                            "y" => {
+                                                cl.pos = None;
+                                                cl.y = tr;
+                                            }
+                                            "scale" => {
+                                                cl.scale_vec = None;
+                                                cl.scale_x = tr.clone();
+                                                cl.scale_y = tr;
+                                            }
+                                            "scale_x" => cl.scale_x = tr,
+                                            "scale_y" => cl.scale_y = tr,
+                                            "rotation" | "rot" => cl.rotation = tr,
+                                            "opacity" => cl.opacity = tr,
+                                            _ => {}
+                                        }
+                                    }
+                                }
                             }
                             "stagger" => {
+                                let by = m.kwargs.get("by").or_else(|| m.args.first()).map(expr_to_string).unwrap_or_else(|| "char".to_string());
+                                let delay = m.kwargs.get("delay").or_else(|| m.args.get(1)).and_then(expr_to_f32).unwrap_or(0.04);
+                                let (st0, st1) = match m.kwargs.get("t") {
+                                    Some(Expr::Range(r0, r1)) => (
+                                        expr_to_f32(r0).unwrap_or(0.0),
+                                        expr_to_f32(r1).unwrap_or(0.6),
+                                    ),
+                                    Some(v) => {
+                                        let s = expr_to_f32(v).unwrap_or(0.0);
+                                        (s, s + 0.5)
+                                    }
+                                    None => (0.0, 0.55),
+                                };
+                                let ease_str = m.kwargs.get("ease").map(expr_to_string).unwrap_or_else(|| "EaseOutExpo".to_string());
+                                let y_off = m
+                                    .kwargs
+                                    .get("y_offset")
+                                    .or_else(|| m.kwargs.get("y"))
+                                    .and_then(expr_to_f32)
+                                    .unwrap_or(0.0);
+                                if y_off != 0.0 || m.kwargs.contains_key("ease") || m.kwargs.contains_key("t") {
+                                    uses_compositor = true;
+                                }
                                 if let Some(ref mut tm) = text_meta {
-                                    let by = m.kwargs.get("by").or_else(|| m.args.first()).map(expr_to_string).unwrap_or_else(|| "char".to_string());
-                                    let delay = m.kwargs.get("delay").or_else(|| m.args.get(1)).and_then(expr_to_f32).unwrap_or(0.04);
-                                    tm.stagger_by = Some(by);
+                                    tm.stagger_by = Some(by.clone());
                                     tm.stagger_delay = delay;
+                                }
+                                if let Some(ref mut cl) = comp_layer {
+                                    cl.stagger_by = Some(by);
+                                    cl.stagger_delay = delay;
+                                    cl.stagger_t0 = st0;
+                                    cl.stagger_dur = (st1 - st0).max(0.05);
+                                    cl.stagger_y_offset = y_off;
+                                    cl.stagger_ease = Easing::from_str(&ease_str);
                                 }
                             }
                             "trim" | "trim_path" => {
@@ -945,6 +1723,9 @@ impl Parser {
                             _ => {}
                         }
                     }
+                    if let Some(cl) = comp_layer {
+                        composite_layers.push(cl);
+                    }
                     if let Some(tm) = text_meta {
                         text_layers.push(tm);
                     }
@@ -952,7 +1733,7 @@ impl Parser {
                         svg_layers.push(sm);
                     }
                 }
-                TokKind::Ident(kw) if matches!(kw.as_str(), "assert" | "marker" | "audio" | "plugin") => {
+                TokKind::Ident(kw) if matches!(kw.as_str(), "assert" | "marker" | "plugin") => {
                     self.adv();
                     self.skip_balanced_parens()?;
                 }
@@ -962,15 +1743,37 @@ impl Parser {
             }
         }
 
-        let comp_cfg = comp.ok_or_else(|| "Missing comp(...) header".to_string())?;
+        let mut comp_cfg = comp.ok_or_else(|| "Missing comp(...) header".to_string())?;
+        if let Some(ev) = top_exposure_ev {
+            comp_cfg.exposure_ev = ev;
+        }
+        if uses_compositor {
+            text_layers.clear();
+            svg_layers.clear();
+            // Auto-hide layers referenced as track mattes unless explicitly marked visible(true)
+            let matte_targets: Vec<String> = composite_layers
+                .iter()
+                .filter_map(|cl| cl.matte.as_ref().map(|(t, _)| t.clone()))
+                .collect();
+            for cl in &mut composite_layers {
+                if !cl.visible_explicit && matte_targets.iter().any(|t| t == &cl.id) {
+                    cl.visible = false;
+                }
+            }
+        } else {
+            composite_layers.clear();
+        }
         Ok(Scene {
             base_dir: base_dir.to_string(),
             comp: comp_cfg,
             black_hole,
             camera,
             post_fx,
+            audio,
+            audio_track: None,
             text_layers,
             svg_layers,
+            composite_layers,
             particles,
         })
     }
@@ -1090,6 +1893,73 @@ fn expr_to_f32(e: &Expr) -> Option<f32> {
     }
 }
 
+fn expr_to_vec2(e: &Expr) -> Option<[f32; 2]> {
+    match e {
+        Expr::Tuple(elems) | Expr::List(elems) if elems.len() >= 2 => {
+            Some([expr_to_f32(&elems[0])?, expr_to_f32(&elems[1])?])
+        }
+        _ => None,
+    }
+}
+
+fn parse_color_expr(e: &Expr, default: [f32; 4]) -> [f32; 4] {
+    match e {
+        Expr::Tuple(elems) | Expr::List(elems) if elems.len() >= 3 => {
+            let r = expr_to_f32(&elems[0]).unwrap_or(default[0]);
+            let g = expr_to_f32(&elems[1]).unwrap_or(default[1]);
+            let b = expr_to_f32(&elems[2]).unwrap_or(default[2]);
+            let a = elems.get(3).and_then(expr_to_f32).unwrap_or(1.0);
+            if r > 1.0 || g > 1.0 || b > 1.0 {
+                [r / 255.0, g / 255.0, b / 255.0, if a > 1.0 { a / 255.0 } else { a }]
+            } else {
+                [r, g, b, a]
+            }
+        }
+        Expr::Str(_) | Expr::Ident(_) => parse_hex_rgba_f32(&expr_to_string(e)),
+        _ => default,
+    }
+}
+
+fn curve_from_expr(e: &Expr) -> Curve {
+    match e {
+        Expr::Call(c) if c.name == "spring" => {
+            let stiffness = c
+                .kwargs
+                .get("stiffness")
+                .or_else(|| c.args.first())
+                .and_then(expr_to_f32)
+                .unwrap_or(180.0);
+            let damping = c
+                .kwargs
+                .get("damping")
+                .or_else(|| c.args.get(1))
+                .and_then(expr_to_f32)
+                .unwrap_or(22.0);
+            let mass = c
+                .kwargs
+                .get("mass")
+                .or_else(|| c.args.get(2))
+                .and_then(expr_to_f32)
+                .unwrap_or(1.0);
+            let v0 = c
+                .kwargs
+                .get("initial_velocity")
+                .or_else(|| c.args.get(3))
+                .and_then(expr_to_f32)
+                .unwrap_or(0.0);
+            Curve::Spring(Spring::new(stiffness, damping, mass, v0))
+        }
+        Expr::Call(c) if c.name == "cubic_bezier" => {
+            let x1 = c.args.first().and_then(expr_to_f32).unwrap_or(0.42);
+            let y1 = c.args.get(1).and_then(expr_to_f32).unwrap_or(0.0);
+            let x2 = c.args.get(2).and_then(expr_to_f32).unwrap_or(0.58);
+            let y2 = c.args.get(3).and_then(expr_to_f32).unwrap_or(1.0);
+            Curve::Ease(Easing::CubicBezier(x1, y1, x2, y2))
+        }
+        _ => Curve::Ease(Easing::from_str(&expr_to_string(e))),
+    }
+}
+
 fn expr_to_string(e: &Expr) -> String {
     match e {
         Expr::Str(s) => s.clone(),
@@ -1181,5 +2051,148 @@ layer("title") | text("Hello {{who}}", size=48) | pos(640, 360)
         assert!((sc.comp.dur - 3.5).abs() < 1e-4);
         assert!((sc.comp.exposure - 1.75).abs() < 1e-4);
         assert_eq!(sc.text_layers[0].text, "Hello Rust");
+    }
+
+    #[test]
+    fn parses_phase1_title_kinet_and_layer_blocks() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("phase1_title.kinet");
+        let sc = parse_kinet_file(&p, &HashMap::new()).expect("parse phase1_title.kinet");
+        assert_eq!(sc.comp.w, 3840);
+        assert_eq!(sc.comp.h, 2160);
+        assert_eq!(sc.comp.tonemap, 3);
+        assert_eq!(sc.composite_layers.len(), 4);
+        assert!(sc.text_layers.is_empty());
+
+        match &sc.composite_layers[0].layer {
+            crate::compositor::Layer::Shader { scene } => {
+                assert_eq!(*scene, crate::scene::ShaderScene::Monolith);
+            }
+            other => panic!("Expected Shader layer 0, got {other:?}"),
+        }
+        match &sc.composite_layers[1].layer {
+            crate::compositor::Layer::Rect { width, height, radius, .. } => {
+                assert!((*width - 1160.0).abs() < 1e-3);
+                assert!((*height - 220.0).abs() < 1e-3);
+                assert!((*radius - 18.0).abs() < 1e-3);
+            }
+            other => panic!("Expected Rect layer 1, got {other:?}"),
+        }
+        // Spring Y on card starts at 2380 and settles near 1780
+        assert!((sc.composite_layers[1].eval_pos(0.10)[1] - 2380.0).abs() < 1e-2);
+        assert!((sc.composite_layers[1].eval_pos(2.50)[1] - 1780.0).abs() < 1.5);
+    }
+
+    #[test]
+    fn parses_phase3_reveal_svg_and_matte() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("phase3_reveal.kinet");
+        let sc = parse_kinet_file(&p, &HashMap::new()).expect("parse phase3_reveal.kinet");
+        assert!((sc.comp.exposure_ev - (-0.35)).abs() < 1e-4);
+        assert_eq!(sc.composite_layers.len(), 6);
+        assert_eq!(sc.composite_layers[0].space, crate::compositor::CompositeSpace::Hdr);
+        assert_eq!(sc.composite_layers[1].space, crate::compositor::CompositeSpace::Display);
+        let matte = sc
+            .composite_layers
+            .iter()
+            .find(|l| l.id == "reveal_matte")
+            .expect("reveal_matte layer");
+        assert!(!matte.visible, "Matte target should auto-hide");
+
+        let logo = sc
+            .composite_layers
+            .iter()
+            .find(|l| l.id == "logo")
+            .expect("logo layer");
+        assert!(matches!(logo.layer, crate::compositor::Layer::Svg { .. }));
+        assert_eq!(
+            logo.matte,
+            Some(("reveal_matte".to_string(), crate::compositor::MatteMode::Alpha))
+        );
+    }
+
+    #[test]
+    fn parses_phase4_media_audio_and_reactive() {
+        let src = r##"
+comp(w=1920, h=1080, fps=60, dur=3.0, tonemap="agx")
+audio(path="assets/beat_test.wav", offset=0.25, volume=0.85)
+
+layer("bg_plate") {
+    video(path="assets/plate_test.mp4", start=0.0, loop=true, fit="cover")
+    anchor("center")
+    pos(960, 540)
+}
+
+layer("badge") {
+    image(path="assets/badge_test.png", width=240, height=120, fit="contain", space="display")
+    anchor("center")
+    pos(960, 200)
+}
+
+layer("card") {
+    rect(width=800, height=180, radius=16, fill="#080c18d8")
+    pos(960, 860)
+    reactive(prop="scale", source="bass", min=1.0, max=1.18, smoothing=0.12)
+    reactive(prop="y", source="high", min=0.0, max=-12.0, smoothing=0.08)
+    reactive(prop="hdr", source="rms", min=0.9, max=1.6, smoothing=0.15, mode="replace")
+}
+"##;
+        let sc = parse_kinet(src, &HashMap::new()).expect("parse phase4 media/audio");
+        let audio = sc.audio.as_ref().expect("audio config");
+        assert_eq!(audio.path, "assets/beat_test.wav");
+        assert!((audio.offset - 0.25).abs() < 1e-6);
+        assert!((audio.volume - 0.85).abs() < 1e-5);
+
+        assert_eq!(sc.composite_layers.len(), 3);
+        let vid = &sc.composite_layers[0];
+        assert_eq!(vid.space, crate::compositor::CompositeSpace::Hdr);
+        match &vid.layer {
+            crate::compositor::Layer::Video {
+                path,
+                start_time,
+                loop_playback,
+                fit,
+                ..
+            } => {
+                assert_eq!(path, "assets/plate_test.mp4");
+                assert!((*start_time - 0.0).abs() < 1e-5);
+                assert!(*loop_playback);
+                assert_eq!(*fit, crate::compositor::FitMode::Cover);
+            }
+            other => panic!("expected Video layer, got {other:?}"),
+        }
+
+        let img = &sc.composite_layers[1];
+        assert_eq!(img.space, crate::compositor::CompositeSpace::Display);
+        match &img.layer {
+            crate::compositor::Layer::Image {
+                path,
+                width,
+                height,
+                fit,
+            } => {
+                assert_eq!(path, "assets/badge_test.png");
+                assert_eq!(*width, Some(240.0));
+                assert_eq!(*height, Some(120.0));
+                assert_eq!(*fit, crate::compositor::FitMode::Contain);
+            }
+            other => panic!("expected Image layer, got {other:?}"),
+        }
+
+        let card = &sc.composite_layers[2];
+        assert_eq!(card.reactive.len(), 3);
+        assert_eq!(card.reactive[0].prop, crate::audio::ReactiveProp::Scale);
+        assert_eq!(card.reactive[0].source, crate::audio::AudioSource::Bass);
+        assert_eq!(card.reactive[0].mode, crate::audio::ReactiveMode::Multiply);
+        assert_eq!(card.reactive[1].prop, crate::audio::ReactiveProp::Y);
+        assert_eq!(card.reactive[1].mode, crate::audio::ReactiveMode::Add);
+        assert_eq!(card.reactive[2].prop, crate::audio::ReactiveProp::Hdr);
+        assert_eq!(card.reactive[2].mode, crate::audio::ReactiveMode::Replace);
     }
 }

@@ -8,6 +8,7 @@ use std::sync::{
 use bytemuck::bytes_of;
 use wgpu::util::DeviceExt;
 
+use crate::compositor::{CompositeLayer, CompositeSpace, GpuCompositor, Layer};
 use crate::lut::{parse_cube_lut, CubeLut};
 use crate::particles::ParticleSystem;
 use crate::rng::seed_key;
@@ -15,20 +16,24 @@ use crate::scene::{parse_hex_rgba_f32, BlackHoleConfig, CameraConfig, Scene, Sha
 use crate::svg::rasterize_svg_layer;
 use crate::text::{rasterize_text_layer, FontCache, RasterizedOverlay};
 use crate::uniforms::{
-    AddUniforms, BhUniforms, BloomUniforms, BlurUniforms, GrainUniforms, LutUniforms,
-    MotionAccumUniforms, OverlayUniforms, TonemapPackUniforms, VignetteUniforms,
+    AddUniforms, BhUniforms, BloomMipUniforms, BloomUniforms, CompositeUniforms, GrainUniforms,
+    LutUniforms, MotionAccumUniforms, OverlayUniforms, TonemapPackUniforms, VignetteUniforms,
 };
 
 const BLACK_HOLE_WGSL: &str = include_str!("shaders/black_hole.wgsl");
 const MONOLITH_WGSL: &str = include_str!("shaders/monolith.wgsl");
 const OCEAN_WGSL: &str = include_str!("shaders/ocean.wgsl");
 const BLOOM_EXTRACT_WGSL: &str = include_str!("shaders/bloom_extract.wgsl");
-const SEPARABLE_BLUR_WGSL: &str = include_str!("shaders/separable_blur.wgsl");
+const BLOOM_DOWN_WGSL: &str = include_str!("shaders/bloom_down.wgsl");
+const BLOOM_TENT_UP_WGSL: &str = include_str!("shaders/bloom_tent_up.wgsl");
+const HORIZ_DOWN_WGSL: &str = include_str!("shaders/horiz_down.wgsl");
+const HORIZ_UP_WGSL: &str = include_str!("shaders/horiz_up.wgsl");
 const BLOOM_UPSAMPLE_ADD_WGSL: &str = include_str!("shaders/bloom_upsample_add.wgsl");
 const VIGNETTE_WGSL: &str = include_str!("shaders/vignette.wgsl");
 const FILM_GRAIN_WGSL: &str = include_str!("shaders/film_grain.wgsl");
 const LUT3D_WGSL: &str = include_str!("shaders/lut3d.wgsl");
 const OVERLAY_RECT_WGSL: &str = include_str!("shaders/composite_rect_u8.wgsl");
+const TONEMAP_TO_DISPLAY_WGSL: &str = include_str!("shaders/tonemap_to_display.wgsl");
 const TONEMAP_PACK_U8_WGSL: &str = include_str!("shaders/tonemap_pack_u8.wgsl");
 const TONEMAP_PACK_U10_WGSL: &str = include_str!("shaders/tonemap_pack_u10.wgsl");
 const MOTION_ACCUM_WGSL: &str = include_str!("shaders/motion_accum.wgsl");
@@ -105,19 +110,6 @@ fn zeroed_bloom() -> BloomUniforms {
     }
 }
 
-fn zeroed_blur() -> BlurUniforms {
-    BlurUniforms {
-        width: 1,
-        height: 1,
-        dir_x: 1,
-        dir_y: 0,
-        radius: 1.0,
-        anamorphic_streak: 0.0,
-        pad1: 0.0,
-        pad2: 0.0,
-    }
-}
-
 fn zeroed_add() -> AddUniforms {
     AddUniforms {
         src_w: 1,
@@ -142,19 +134,27 @@ pub struct GargantuaEngine {
 
     bloom_w: u32,
     bloom_h: u32,
+    bloom_mip_dims: [(u32, u32); 5],
+    bloom_has_streak: bool,
+    streak_mip_dims: [(u32, u32); 4],
     flare_w: u32,
     flare_h: u32,
+    flare_mip_dims: [(u32, u32); 5],
     pack_bytes: u64,
 
     // Pipelines
     pipe_bh: wgpu::ComputePipeline,
     pipe_extract: wgpu::ComputePipeline,
-    pipe_blur: wgpu::ComputePipeline,
+    pipe_bloom_down: wgpu::ComputePipeline,
+    pipe_bloom_up: wgpu::ComputePipeline,
+    pipe_horiz_down: wgpu::ComputePipeline,
+    pipe_horiz_up: wgpu::ComputePipeline,
     pipe_add: wgpu::ComputePipeline,
     pipe_vignette: wgpu::ComputePipeline,
     pipe_grain: wgpu::ComputePipeline,
     pipe_lut: wgpu::ComputePipeline,
     pipe_overlay: wgpu::ComputePipeline,
+    pipe_tonemap_display: wgpu::ComputePipeline,
     pipe_tonemap: wgpu::ComputePipeline,
 
     // Buffers
@@ -168,37 +168,50 @@ pub struct GargantuaEngine {
     // Uniforms
     u_bh: wgpu::Buffer,
     u_bloom_ext: wgpu::Buffer,
-    u_bloom_bx: wgpu::Buffer,
-    u_bloom_by: wgpu::Buffer,
     u_bloom_add: wgpu::Buffer,
     u_flare_ext: wgpu::Buffer,
-    u_flare_bx: wgpu::Buffer,
-    u_flare_by: wgpu::Buffer,
     u_flare_add: wgpu::Buffer,
     _u_vignette: wgpu::Buffer,
     u_grain: wgpu::Buffer,
     u_lut: wgpu::Buffer,
     _u_tonemap: wgpu::Buffer,
+    _u_tonemap_pack_only: wgpu::Buffer,
+
+    _u_bloom_down: Vec<wgpu::Buffer>,
+    _u_bloom_up: Vec<wgpu::Buffer>,
+    _bloom_mips: Vec<wgpu::Buffer>,
+    _u_streak_down: Vec<wgpu::Buffer>,
+    _u_streak_up: Vec<wgpu::Buffer>,
+    _streak_mips: Vec<wgpu::Buffer>,
+    _u_flare_down: Vec<wgpu::Buffer>,
+    _u_flare_up: Vec<wgpu::Buffer>,
+    _flare_mips: Vec<wgpu::Buffer>,
 
     // Ping-pong bind groups
     bg_bh: wgpu::BindGroup,
+    bg_bh_b: wgpu::BindGroup,
     bg_bloom_ext: [wgpu::BindGroup; 2],
-    bg_bloom_bx: wgpu::BindGroup,
-    bg_bloom_by: wgpu::BindGroup,
+    bg_bloom_down: Vec<wgpu::BindGroup>,
+    bg_bloom_up: Vec<wgpu::BindGroup>,
+    bg_streak_down: Vec<wgpu::BindGroup>,
+    bg_streak_up: Vec<wgpu::BindGroup>,
     bg_bloom_add: [wgpu::BindGroup; 2],
     bg_flare_ext: [wgpu::BindGroup; 2],
-    bg_flare_bx: wgpu::BindGroup,
-    bg_flare_by: wgpu::BindGroup,
+    bg_flare_down: Vec<wgpu::BindGroup>,
+    bg_flare_up: Vec<wgpu::BindGroup>,
     bg_flare_add: [wgpu::BindGroup; 2],
     bg_vignette: [wgpu::BindGroup; 2],
     bg_grain: [wgpu::BindGroup; 2],
     bg_lut: Option<[wgpu::BindGroup; 2]>,
     lut_meta: Option<CubeLut>,
+    bg_tm_display: [wgpu::BindGroup; 2],
     bg_tonemap: [wgpu::BindGroup; 2],
+    bg_tonemap_pack_only: [wgpu::BindGroup; 2],
 
     // Cached CPU->GPU typography & SVG overlay textures
     font_cache: FontCache,
     overlay_cache: HashMap<String, CachedOverlayGpu>,
+    compositor: Option<GpuCompositor>,
 
     // Optional GPU Compute Particle Engine
     particles: Option<ParticleSystem>,
@@ -217,9 +230,6 @@ impl GargantuaEngine {
     }
 
     pub fn from_scene(scene: Scene) -> Self {
-        let width = scene.comp.w.max(1);
-        let height = scene.comp.h.max(1);
-
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::PRIMARY,
             ..Default::default()
@@ -256,17 +266,49 @@ impl GargantuaEngine {
         ))
         .expect("Failed to create wgpu device");
 
+        Self::from_scene_with_gpu(scene, device, queue, adapter_name)
+    }
+
+    pub fn from_scene_with_gpu(
+        mut scene: Scene,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+    ) -> Self {
+        if scene.audio.is_some() && scene.audio_track.is_none() {
+            if let Err(e) = scene.resolve_and_load_audio() {
+                eprintln!("[kine-rs] Warning: {e}");
+            }
+        }
+        let width = scene.comp.w.max(1);
+        let height = scene.comp.h.max(1);
+
         let render_scale = (width as f32) / (scene.comp.design_w.max(1) as f32);
         let bloom_w = (width / 2).max(2);
         let bloom_h = (height / 2).max(2);
-        let flare_stretch = scene
+        let mut bloom_mip_dims = [(bloom_w, bloom_h); 5];
+        for i in 1..5 {
+            let (pw, ph) = bloom_mip_dims[i - 1];
+            bloom_mip_dims[i] = ((pw / 2).max(2), (ph / 2).max(2));
+        }
+        let bloom_has_streak = scene
             .post_fx
-            .anamorphic_flare
+            .hdr_bloom
             .as_ref()
-            .map(|f| f.stretch.max(1.0))
-            .unwrap_or(8.0);
-        let flare_w = ((width as f32 / flare_stretch) as u32).max(4);
+            .map(|b| b.anamorphic_streak > 0.001)
+            .unwrap_or(false);
+        let mut streak_mip_dims = [bloom_mip_dims[2]; 4];
+        for i in 1..4 {
+            let (pw, ph) = streak_mip_dims[i - 1];
+            streak_mip_dims[i] = ((pw / 2).max(2), ph);
+        }
+        let flare_w = (width / 4).max(4);
         let flare_h = (height / 4).max(2);
+        let mut flare_mip_dims = [(flare_w, flare_h); 5];
+        for i in 1..5 {
+            let (pw, ph) = flare_mip_dims[i - 1];
+            flare_mip_dims[i] = ((pw / 2).max(2), ph);
+        }
 
         let hdr_bytes = (width as u64) * (height as u64) * 16;
         let bloom_bytes = (bloom_w as u64) * (bloom_h as u64) * 16;
@@ -286,9 +328,7 @@ impl GargantuaEngine {
         let hdr_a = make_storage("hdr_a", hdr_bytes, wgpu::BufferUsages::COPY_DST);
         let hdr_b = make_storage("hdr_b", hdr_bytes, wgpu::BufferUsages::empty());
         let bloom_a = make_storage("bloom_a", bloom_bytes, wgpu::BufferUsages::empty());
-        let bloom_b = make_storage("bloom_b", bloom_bytes, wgpu::BufferUsages::empty());
         let flare_a = make_storage("flare_a", flare_bytes, wgpu::BufferUsages::empty());
-        let flare_b = make_storage("flare_b", flare_bytes, wgpu::BufferUsages::empty());
         let pack_out = make_storage("pack_out", pack_bytes, wgpu::BufferUsages::COPY_SRC);
 
         let make_staging = |label: &str| {
@@ -312,12 +352,17 @@ impl GargantuaEngine {
         };
         let pipe_bh = create_compute_pipeline(&device, pipe_bh_label, pipe_bh_wgsl);
         let pipe_extract = create_compute_pipeline(&device, "bloom_extract", BLOOM_EXTRACT_WGSL);
-        let pipe_blur = create_compute_pipeline(&device, "separable_blur", SEPARABLE_BLUR_WGSL);
+        let pipe_bloom_down = create_compute_pipeline(&device, "bloom_down", BLOOM_DOWN_WGSL);
+        let pipe_bloom_up = create_compute_pipeline(&device, "bloom_tent_up", BLOOM_TENT_UP_WGSL);
+        let pipe_horiz_down = create_compute_pipeline(&device, "horiz_down", HORIZ_DOWN_WGSL);
+        let pipe_horiz_up = create_compute_pipeline(&device, "horiz_up", HORIZ_UP_WGSL);
         let pipe_add = create_compute_pipeline(&device, "bloom_upsample_add", BLOOM_UPSAMPLE_ADD_WGSL);
         let pipe_vignette = create_compute_pipeline(&device, "vignette", VIGNETTE_WGSL);
         let pipe_grain = create_compute_pipeline(&device, "film_grain", FILM_GRAIN_WGSL);
         let pipe_lut = create_compute_pipeline(&device, "lut3d", LUT3D_WGSL);
         let pipe_overlay = create_compute_pipeline(&device, "overlay_rect_u8", OVERLAY_RECT_WGSL);
+        let pipe_tonemap_display =
+            create_compute_pipeline(&device, "tonemap_to_display", TONEMAP_TO_DISPLAY_WGSL);
         let pipe_tonemap = if scene.comp.bit_depth == 10 {
             create_compute_pipeline(&device, "tonemap_pack_u10", TONEMAP_PACK_U10_WGSL)
         } else {
@@ -351,13 +396,9 @@ impl GargantuaEngine {
             },
         );
         let u_bloom_ext = make_uniform_buf(&device, "u_bloom_ext", &zeroed_bloom());
-        let u_bloom_bx = make_uniform_buf(&device, "u_bloom_bx", &zeroed_blur());
-        let u_bloom_by = make_uniform_buf(&device, "u_bloom_by", &zeroed_blur());
         let u_bloom_add = make_uniform_buf(&device, "u_bloom_add", &zeroed_add());
 
         let u_flare_ext = make_uniform_buf(&device, "u_flare_ext", &zeroed_bloom());
-        let u_flare_bx = make_uniform_buf(&device, "u_flare_bx", &zeroed_blur());
-        let u_flare_by = make_uniform_buf(&device, "u_flare_by", &zeroed_blur());
         let u_flare_add = make_uniform_buf(&device, "u_flare_add", &zeroed_add());
 
         let vig = scene.post_fx.vignette.clone();
@@ -400,6 +441,7 @@ impl GargantuaEngine {
         let optics_on = scene.comp.tonemap == 3
             || scene.comp.shader_scene == ShaderScene::Monolith
             || scene.comp.shader_scene == ShaderScene::Ocean;
+        let eff_exposure = scene.comp.exposure * 2.0f32.powf(scene.comp.exposure_ev);
         let u_tonemap = make_uniform_buf(
             &device,
             "u_tonemap",
@@ -407,21 +449,123 @@ impl GargantuaEngine {
                 width,
                 height,
                 mode: scene.comp.tonemap,
-                exposure: scene.comp.exposure,
+                exposure: eff_exposure,
                 is_linear: if scene.comp.linear_color { 1 } else { 0 },
                 halation: if optics_on { 0.08 } else { 0.0 },
                 ca_strength: if optics_on { 0.0016 } else { 0.0 },
                 pad2: 0,
             },
         );
+        let u_tonemap_pack_only = make_uniform_buf(
+            &device,
+            "u_tonemap_pack_only",
+            &TonemapPackUniforms {
+                width,
+                height,
+                mode: 0,
+                exposure: 1.0,
+                is_linear: 1,
+                halation: 0.0,
+                ca_strength: 0.0,
+                pad2: 0,
+            },
+        );
 
         let bg_bh = bind_storage_pass(&device, &pipe_bh, "bg_bh", &u_bh, &[&hdr_a]);
+        let bg_bh_b = bind_storage_pass(&device, &pipe_bh, "bg_bh_b", &u_bh, &[&hdr_b]);
         let bg_bloom_ext = [
             bind_storage_pass(&device, &pipe_extract, "bg_bloom_ext_a", &u_bloom_ext, &[&hdr_a, &bloom_a]),
             bind_storage_pass(&device, &pipe_extract, "bg_bloom_ext_b", &u_bloom_ext, &[&hdr_b, &bloom_a]),
         ];
-        let bg_bloom_bx = bind_storage_pass(&device, &pipe_blur, "bg_bloom_bx", &u_bloom_bx, &[&bloom_a, &bloom_b]);
-        let bg_bloom_by = bind_storage_pass(&device, &pipe_blur, "bg_bloom_by", &u_bloom_by, &[&bloom_b, &bloom_a]);
+
+        let mut bloom_mips = Vec::with_capacity(4);
+        for (idx, &(mw, mh)) in bloom_mip_dims.iter().skip(1).enumerate() {
+            let sz = (mw as u64) * (mh as u64) * 16;
+            bloom_mips.push(make_storage(&format!("bloom_mip_{}", idx + 1), sz, wgpu::BufferUsages::empty()));
+        }
+        let mut _u_bloom_down = Vec::with_capacity(4);
+        let mut bg_bloom_down = Vec::with_capacity(4);
+        let mut _u_bloom_up = Vec::with_capacity(4);
+        let mut bg_bloom_up = Vec::with_capacity(4);
+        for lvl in 0..4 {
+            let (sw, sh) = bloom_mip_dims[lvl];
+            let (dw, dh) = bloom_mip_dims[lvl + 1];
+            let src_b = if lvl == 0 { &bloom_a } else { &bloom_mips[lvl - 1] };
+            let dst_b = &bloom_mips[lvl];
+            let u_d = make_uniform_buf(
+                &device,
+                &format!("u_bloom_down_{lvl}"),
+                &BloomMipUniforms { src_w: sw, src_h: sh, dst_w: dw, dst_h: dh },
+            );
+            bg_bloom_down.push(bind_storage_pass(
+                &device,
+                &pipe_bloom_down,
+                &format!("bg_bloom_down_{lvl}"),
+                &u_d,
+                &[src_b, dst_b],
+            ));
+            _u_bloom_down.push(u_d);
+
+            let u_u = make_uniform_buf(
+                &device,
+                &format!("u_bloom_up_{lvl}"),
+                &BloomMipUniforms { src_w: dw, src_h: dh, dst_w: sw, dst_h: sh },
+            );
+            bg_bloom_up.push(bind_storage_pass(
+                &device,
+                &pipe_bloom_up,
+                &format!("bg_bloom_up_{lvl}"),
+                &u_u,
+                &[dst_b, src_b],
+            ));
+            _u_bloom_up.push(u_u);
+        }
+
+        // Anisotropic horizontal streak pyramid on bloom mip[2] (1/8 -> 1/16 -> 1/32 -> 1/64 -> 1/8)
+        let mut streak_mips = Vec::with_capacity(3);
+        for (idx, &(mw, mh)) in streak_mip_dims.iter().skip(1).enumerate() {
+            let sz = (mw as u64) * (mh as u64) * 16;
+            streak_mips.push(make_storage(&format!("streak_mip_{}", idx + 1), sz, wgpu::BufferUsages::empty()));
+        }
+        let mut _u_streak_down = Vec::with_capacity(3);
+        let mut bg_streak_down = Vec::with_capacity(3);
+        let mut _u_streak_up = Vec::with_capacity(3);
+        let mut bg_streak_up = Vec::with_capacity(3);
+        let mip2_buf = &bloom_mips[1];
+        for lvl in 0..3 {
+            let (sw, sh) = streak_mip_dims[lvl];
+            let (dw, dh) = streak_mip_dims[lvl + 1];
+            let src_b = if lvl == 0 { mip2_buf } else { &streak_mips[lvl - 1] };
+            let dst_b = &streak_mips[lvl];
+            let u_d = make_uniform_buf(
+                &device,
+                &format!("u_streak_down_{lvl}"),
+                &BloomMipUniforms { src_w: sw, src_h: sh, dst_w: dw, dst_h: dh },
+            );
+            bg_streak_down.push(bind_storage_pass(
+                &device,
+                &pipe_horiz_down,
+                &format!("bg_streak_down_{lvl}"),
+                &u_d,
+                &[src_b, dst_b],
+            ));
+            _u_streak_down.push(u_d);
+
+            let u_u = make_uniform_buf(
+                &device,
+                &format!("u_streak_up_{lvl}"),
+                &BloomMipUniforms { src_w: dw, src_h: dh, dst_w: sw, dst_h: sh },
+            );
+            bg_streak_up.push(bind_storage_pass(
+                &device,
+                &pipe_horiz_up,
+                &format!("bg_streak_up_{lvl}"),
+                &u_u,
+                &[dst_b, src_b],
+            ));
+            _u_streak_up.push(u_u);
+        }
+
         let bg_bloom_add = [
             bind_storage_pass(&device, &pipe_add, "bg_bloom_add_ab", &u_bloom_add, &[&hdr_a, &bloom_a, &hdr_b]),
             bind_storage_pass(&device, &pipe_add, "bg_bloom_add_ba", &u_bloom_add, &[&hdr_b, &bloom_a, &hdr_a]),
@@ -431,8 +575,48 @@ impl GargantuaEngine {
             bind_storage_pass(&device, &pipe_extract, "bg_flare_ext_a", &u_flare_ext, &[&hdr_a, &flare_a]),
             bind_storage_pass(&device, &pipe_extract, "bg_flare_ext_b", &u_flare_ext, &[&hdr_b, &flare_a]),
         ];
-        let bg_flare_bx = bind_storage_pass(&device, &pipe_blur, "bg_flare_bx", &u_flare_bx, &[&flare_a, &flare_b]);
-        let bg_flare_by = bind_storage_pass(&device, &pipe_blur, "bg_flare_by", &u_flare_by, &[&flare_b, &flare_a]);
+        let mut flare_mips = Vec::with_capacity(4);
+        for (idx, &(mw, mh)) in flare_mip_dims.iter().skip(1).enumerate() {
+            let sz = (mw as u64) * (mh as u64) * 16;
+            flare_mips.push(make_storage(&format!("flare_mip_{}", idx + 1), sz, wgpu::BufferUsages::empty()));
+        }
+        let mut _u_flare_down = Vec::with_capacity(4);
+        let mut bg_flare_down = Vec::with_capacity(4);
+        let mut _u_flare_up = Vec::with_capacity(4);
+        let mut bg_flare_up = Vec::with_capacity(4);
+        for lvl in 0..4 {
+            let (sw, sh) = flare_mip_dims[lvl];
+            let (dw, dh) = flare_mip_dims[lvl + 1];
+            let src_b = if lvl == 0 { &flare_a } else { &flare_mips[lvl - 1] };
+            let dst_b = &flare_mips[lvl];
+            let u_d = make_uniform_buf(
+                &device,
+                &format!("u_flare_down_{lvl}"),
+                &BloomMipUniforms { src_w: sw, src_h: sh, dst_w: dw, dst_h: dh },
+            );
+            bg_flare_down.push(bind_storage_pass(
+                &device,
+                &pipe_horiz_down,
+                &format!("bg_flare_down_{lvl}"),
+                &u_d,
+                &[src_b, dst_b],
+            ));
+            _u_flare_down.push(u_d);
+
+            let u_u = make_uniform_buf(
+                &device,
+                &format!("u_flare_up_{lvl}"),
+                &BloomMipUniforms { src_w: dw, src_h: dh, dst_w: sw, dst_h: sh },
+            );
+            bg_flare_up.push(bind_storage_pass(
+                &device,
+                &pipe_horiz_up,
+                &format!("bg_flare_up_{lvl}"),
+                &u_u,
+                &[dst_b, src_b],
+            ));
+            _u_flare_up.push(u_u);
+        }
         let bg_flare_add = [
             bind_storage_pass(&device, &pipe_add, "bg_flare_add_ab", &u_flare_add, &[&hdr_a, &flare_a, &hdr_b]),
             bind_storage_pass(&device, &pipe_add, "bg_flare_add_ba", &u_flare_add, &[&hdr_b, &flare_a, &hdr_a]),
@@ -470,9 +654,17 @@ impl GargantuaEngine {
             }
         }
 
+        let bg_tm_display = [
+            bind_storage_pass(&device, &pipe_tonemap_display, "bg_tm_disp_ab", &u_tonemap, &[&hdr_a, &hdr_b]),
+            bind_storage_pass(&device, &pipe_tonemap_display, "bg_tm_disp_ba", &u_tonemap, &[&hdr_b, &hdr_a]),
+        ];
         let bg_tonemap = [
             bind_storage_pass(&device, &pipe_tonemap, "bg_tm_a", &u_tonemap, &[&hdr_a, &pack_out]),
             bind_storage_pass(&device, &pipe_tonemap, "bg_tm_b", &u_tonemap, &[&hdr_b, &pack_out]),
+        ];
+        let bg_tonemap_pack_only = [
+            bind_storage_pass(&device, &pipe_tonemap, "bg_tmpk_a", &u_tonemap_pack_only, &[&hdr_a, &pack_out]),
+            bind_storage_pass(&device, &pipe_tonemap, "bg_tmpk_b", &u_tonemap_pack_only, &[&hdr_b, &pack_out]),
         ];
 
         let particles = scene.particles.clone().map(|pcfg| {
@@ -565,7 +757,7 @@ impl GargantuaEngine {
                 (None, None, None, None, None)
             };
 
-        let bg_clear_bytes = if scene.black_hole.is_none() {
+        let bg_clear_bytes = if scene.black_hole.is_none() || !scene.composite_layers.is_empty() {
             let bg_rgba = if scene.comp.bg.eq_ignore_ascii_case("transparent") {
                 [0.0f32; 4]
             } else {
@@ -575,6 +767,12 @@ impl GargantuaEngine {
             px_bytes.repeat((width as usize) * (height as usize))
         } else {
             Vec::new()
+        };
+
+        let compositor = if !scene.composite_layers.is_empty() {
+            Some(GpuCompositor::new(&device, width, height, &hdr_b, &hdr_a))
+        } else {
+            None
         };
 
         let engine = Self {
@@ -587,17 +785,25 @@ impl GargantuaEngine {
             render_scale,
             bloom_w,
             bloom_h,
+            bloom_mip_dims,
+            bloom_has_streak,
+            streak_mip_dims,
             flare_w,
             flare_h,
+            flare_mip_dims,
             pack_bytes,
             pipe_bh,
             pipe_extract,
-            pipe_blur,
+            pipe_bloom_down,
+            pipe_bloom_up,
+            pipe_horiz_down,
+            pipe_horiz_up,
             pipe_add,
             pipe_vignette,
             pipe_grain,
             pipe_lut,
             pipe_overlay,
+            pipe_tonemap_display,
             pipe_tonemap,
             hdr_a,
             hdr_b,
@@ -611,33 +817,45 @@ impl GargantuaEngine {
             bg_clear_bytes,
             u_bh,
             u_bloom_ext,
-            u_bloom_bx,
-            u_bloom_by,
             u_bloom_add,
             u_flare_ext,
-            u_flare_bx,
-            u_flare_by,
             u_flare_add,
             _u_vignette: u_vignette,
             u_grain,
             u_lut,
             _u_tonemap: u_tonemap,
+            _u_tonemap_pack_only: u_tonemap_pack_only,
+            _u_bloom_down,
+            _u_bloom_up,
+            _bloom_mips: bloom_mips,
+            _u_streak_down,
+            _u_streak_up,
+            _streak_mips: streak_mips,
+            _u_flare_down,
+            _u_flare_up,
+            _flare_mips: flare_mips,
             bg_bh,
+            bg_bh_b,
             bg_bloom_ext,
-            bg_bloom_bx,
-            bg_bloom_by,
+            bg_bloom_down,
+            bg_bloom_up,
+            bg_streak_down,
+            bg_streak_up,
             bg_bloom_add,
             bg_flare_ext,
-            bg_flare_bx,
-            bg_flare_by,
+            bg_flare_down,
+            bg_flare_up,
             bg_flare_add,
             bg_vignette,
             bg_grain,
             bg_lut,
             lut_meta,
+            bg_tm_display,
             bg_tonemap,
+            bg_tonemap_pack_only,
             font_cache: FontCache::new(),
             overlay_cache: HashMap::new(),
+            compositor,
             particles,
             pipe_accum,
             pipe_resolve,
@@ -652,7 +870,6 @@ impl GargantuaEngine {
     fn write_static_post_uniforms(&self) {
         let w = self.width;
         let h = self.height;
-        let rs = (w as f32) / 1920.0;
 
         if let Some(ref b) = self.scene.post_fx.hdr_bloom {
             self.queue.write_buffer(
@@ -668,35 +885,6 @@ impl GargantuaEngine {
                     pad1: 0.0,
                     pad2: 0.0,
                     tint: b.tint,
-                }),
-            );
-            let rad_half = (b.radius * rs * 0.5).max(1.0);
-            self.queue.write_buffer(
-                &self.u_bloom_bx,
-                0,
-                bytes_of(&BlurUniforms {
-                    width: self.bloom_w,
-                    height: self.bloom_h,
-                    dir_x: 1,
-                    dir_y: 0,
-                    radius: rad_half,
-                    anamorphic_streak: b.anamorphic_streak,
-                    pad1: 0.0,
-                    pad2: 0.0,
-                }),
-            );
-            self.queue.write_buffer(
-                &self.u_bloom_by,
-                0,
-                bytes_of(&BlurUniforms {
-                    width: self.bloom_w,
-                    height: self.bloom_h,
-                    dir_x: 0,
-                    dir_y: 1,
-                    radius: rad_half,
-                    anamorphic_streak: 0.0,
-                    pad1: 0.0,
-                    pad2: 0.0,
                 }),
             );
         }
@@ -717,50 +905,31 @@ impl GargantuaEngine {
                     tint: f.tint,
                 }),
             );
-            let rad_half = (((f.radius * rs) / (f.stretch * 0.5).max(1.0)) * 0.5).max(1.0);
-            self.queue.write_buffer(
-                &self.u_flare_bx,
-                0,
-                bytes_of(&BlurUniforms {
-                    width: self.flare_w,
-                    height: self.flare_h,
-                    dir_x: 1,
-                    dir_y: 0,
-                    radius: rad_half,
-                    anamorphic_streak: 0.0,
-                    pad1: 0.0,
-                    pad2: 0.0,
-                }),
-            );
-            self.queue.write_buffer(
-                &self.u_flare_by,
-                0,
-                bytes_of(&BlurUniforms {
-                    width: self.flare_w,
-                    height: self.flare_h,
-                    dir_x: 0,
-                    dir_y: 1,
-                    radius: rad_half,
-                    anamorphic_streak: 0.0,
-                    pad1: 0.0,
-                    pad2: 0.0,
-                }),
-            );
         }
     }
 
     fn write_primary_uniforms(&self, t: f32) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32) {
+        self.write_primary_uniforms_for_scene(t, self.scene.comp.shader_scene, true)
+    }
+
+    fn write_primary_uniforms_for_scene(
+        &self,
+        t: f32,
+        shader_scene: ShaderScene,
+        clear_hdr_a_if_empty: bool,
+    ) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32) {
         let cam = compute_camera_basis_for_scene(
             self.scene.black_hole.as_ref(),
             self.scene.camera.as_ref(),
-            self.scene.comp.shader_scene,
+            shader_scene,
             t,
         );
         if self.scene.black_hole.is_some()
-            || matches!(self.scene.comp.shader_scene, ShaderScene::Monolith | ShaderScene::Ocean)
+            || matches!(shader_scene, ShaderScene::Monolith | ShaderScene::Ocean)
+            || !self.scene.composite_layers.is_empty()
         {
             let mut bh_val = self.scene.black_hole.clone().unwrap_or_default();
-            if matches!(self.scene.comp.shader_scene, ShaderScene::Monolith | ShaderScene::Ocean)
+            if matches!(shader_scene, ShaderScene::Monolith | ShaderScene::Ocean)
                 && self.scene.black_hole.is_none()
             {
                 bh_val.exposure = 1.35;
@@ -796,7 +965,7 @@ impl GargantuaEngine {
                     cam_up: [cam.4[0], cam.4[1], cam.4[2], 0.0],
                 }),
             );
-        } else {
+        } else if clear_hdr_a_if_empty {
             self.queue.write_buffer(&self.hdr_a, 0, &self.bg_clear_bytes);
         }
         (cam.0, cam.1, cam.2, cam.3, cam.4, cam.5)
@@ -955,7 +1124,44 @@ impl GargantuaEngine {
         }
     }
 
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn pack_out_buffer(&self) -> &wgpu::Buffer {
+        &self.pack_out
+    }
+
     pub fn submit_frame(&mut self, slot: usize, t: f32) {
+        let mut enc = self.encode_frame(t);
+        enc.copy_buffer_to_buffer(&self.pack_out, 0, &self.staging[slot], 0, self.pack_bytes);
+        self.queue.submit(Some(enc.finish()));
+
+        self.staging_state[slot].store(0, Ordering::Release);
+        let state_flag = self.staging_state[slot].clone();
+        self.staging[slot]
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                state_flag.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
+            });
+        // Progress GPU queue & pending readbacks non-blockingly while queuing next slot
+        self.device.poll(wgpu::Maintain::Poll);
+    }
+
+    pub fn submit_preview_frame<F>(&mut self, t: f32, blit_into_surface: F)
+    where
+        F: FnOnce(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::Buffer),
+    {
+        let mut enc = self.encode_frame(t);
+        blit_into_surface(&self.device, &self.queue, &mut enc, &self.pack_out);
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    fn encode_frame(&mut self, t: f32) -> wgpu::CommandEncoder {
         let mb_samples = self.scene.comp.motion_blur_samples.max(1);
         let gx_full = self.width.div_ceil(8);
         let gy_full = self.height.div_ceil(8);
@@ -1026,7 +1232,128 @@ impl GargantuaEngine {
             label: Some("kine_frame_enc"),
         });
 
-        if mb_samples > 1 && self.pipe_resolve.is_some() {
+        let mut prepared_comp_layers: Vec<(usize, CompositeLayer, Option<(String, CompositeUniforms)>)> = Vec::new();
+        let mut prepared_by_id = HashMap::new();
+        let mut has_display_layers = false;
+        let audio_track = self.scene.audio_track.as_ref();
+        let audio_offset = self.scene.audio.as_ref().map(|a| a.offset).unwrap_or(0.0);
+
+        if !self.scene.composite_layers.is_empty() && self.compositor.is_some() {
+            if !self.bg_clear_bytes.is_empty() {
+                self.queue.write_buffer(&self.hdr_a, 0, &self.bg_clear_bytes);
+            }
+            let layers = self.scene.composite_layers.clone();
+            for (slot_idx, cl) in layers.into_iter().enumerate() {
+                if cl.visible
+                    && cl.space == CompositeSpace::Display
+                    && matches!(
+                        cl.layer,
+                        Layer::Rect { .. }
+                            | Layer::Text { .. }
+                            | Layer::Svg { .. }
+                            | Layer::Image { .. }
+                            | Layer::Video { .. }
+                    )
+                {
+                    has_display_layers = true;
+                }
+                let prep = match &cl.layer {
+                    Layer::Shader { scene: sh_sc } => {
+                        let _ = self.write_primary_uniforms_for_scene(t, *sh_sc, false);
+                        None
+                    }
+                    Layer::Rect { .. }
+                    | Layer::Text { .. }
+                    | Layer::Svg { .. }
+                    | Layer::Image { .. }
+                    | Layer::Video { .. } => {
+                        let res = match self.compositor.as_mut().unwrap().prepare_vector_layer(
+                            &self.device,
+                            &self.queue,
+                            &base_dir,
+                            &cl,
+                            t,
+                            self.render_scale,
+                            self.width,
+                            self.height,
+                            audio_track,
+                            audio_offset,
+                        ) {
+                            Ok(opt) => opt,
+                            Err(err) => {
+                                eprintln!("[kine-rs] Media layer '{}' error: {err}", cl.id);
+                                None
+                            }
+                        };
+                        if let Some((ref k, ref u)) = res {
+                            prepared_by_id.insert(cl.id.clone(), (k.clone(), *u));
+                        }
+                        res
+                    }
+                };
+                prepared_comp_layers.push((slot_idx, cl, prep));
+            }
+
+            let mut comp = self.compositor.take().unwrap();
+            for (slot_idx, cl, prep) in &prepared_comp_layers {
+                if !cl.visible {
+                    continue;
+                }
+                match &cl.layer {
+                    Layer::Shader { .. } => {
+                        if t >= cl.in_time && cl.out_time.map(|e| t <= e).unwrap_or(true) {
+                            {
+                                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("kine_shader_layer"),
+                                    timestamp_writes: None,
+                                });
+                                cp.set_pipeline(&self.pipe_bh);
+                                cp.set_bind_group(0, &self.bg_bh_b, &[]);
+                                cp.dispatch_workgroups(gx_full, gy_full, 1);
+                            }
+                            comp.copy_hdr_buf_to_shader_tex(&mut enc, self.width, self.height);
+                            comp.composite_shader_tex(
+                                &self.device,
+                                &self.queue,
+                                &mut enc,
+                                &self.hdr_a,
+                                self.width,
+                                self.height,
+                                cl,
+                                t,
+                                self.render_scale,
+                                *slot_idx,
+                                audio_track,
+                                audio_offset,
+                            );
+                        }
+                    }
+                    Layer::Image { .. } | Layer::Video { .. } if cl.space == CompositeSpace::Hdr => {
+                        if let Some((key, uni)) = prep {
+                            let matte_ref = cl.matte.as_ref().and_then(|(tgt, mode)| {
+                                prepared_by_id
+                                    .get(tgt)
+                                    .map(|(mk, mu)| (mk.as_str(), *mode, mu))
+                            });
+                            comp.record_vector_composite(
+                                &self.device,
+                                &self.queue,
+                                &mut enc,
+                                &self.hdr_a,
+                                self.width,
+                                self.height,
+                                *slot_idx,
+                                key,
+                                *uni,
+                                matte_ref,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.compositor = Some(comp);
+        } else if mb_samples > 1 && self.pipe_resolve.is_some() {
             if let (Some(ref p_res), Some(ref bg_res)) = (&self.pipe_resolve, &self.bg_resolve) {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("kine_mb_resolve"),
@@ -1040,25 +1367,47 @@ impl GargantuaEngine {
             self.render_primary_subframe(t, t, &mut enc);
         }
 
+        let mut cur_is_a = true;
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("kine_post_passes"),
+                label: Some("kine_post_bloom"),
                 timestamp_writes: None,
             });
 
-            let mut cur_is_a = true;
             if self.scene.post_fx.hdr_bloom.is_some() {
                 let s = if cur_is_a { 0 } else { 1 };
                 cp.set_pipeline(&self.pipe_extract);
                 cp.set_bind_group(0, &self.bg_bloom_ext[s], &[]);
                 cp.dispatch_workgroups(gx_bloom, gy_bloom, 1);
 
-                cp.set_pipeline(&self.pipe_blur);
-                cp.set_bind_group(0, &self.bg_bloom_bx, &[]);
-                cp.dispatch_workgroups(gx_bloom, gy_bloom, 1);
+                cp.set_pipeline(&self.pipe_bloom_down);
+                for lvl in 0..4 {
+                    let (dw, dh) = self.bloom_mip_dims[lvl + 1];
+                    cp.set_bind_group(0, &self.bg_bloom_down[lvl], &[]);
+                    cp.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+                }
 
-                cp.set_bind_group(0, &self.bg_bloom_by, &[]);
-                cp.dispatch_workgroups(gx_bloom, gy_bloom, 1);
+                if self.bloom_has_streak {
+                    cp.set_pipeline(&self.pipe_horiz_down);
+                    for lvl in 0..3 {
+                        let (dw, dh) = self.streak_mip_dims[lvl + 1];
+                        cp.set_bind_group(0, &self.bg_streak_down[lvl], &[]);
+                        cp.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+                    }
+                    cp.set_pipeline(&self.pipe_horiz_up);
+                    for lvl in (0..3).rev() {
+                        let (dw, dh) = self.streak_mip_dims[lvl];
+                        cp.set_bind_group(0, &self.bg_streak_up[lvl], &[]);
+                        cp.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+                    }
+                }
+
+                cp.set_pipeline(&self.pipe_bloom_up);
+                for lvl in (0..4).rev() {
+                    let (dw, dh) = self.bloom_mip_dims[lvl];
+                    cp.set_bind_group(0, &self.bg_bloom_up[lvl], &[]);
+                    cp.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+                }
 
                 cp.set_pipeline(&self.pipe_add);
                 cp.set_bind_group(0, &self.bg_bloom_add[s], &[]);
@@ -1072,18 +1421,68 @@ impl GargantuaEngine {
                 cp.set_bind_group(0, &self.bg_flare_ext[s], &[]);
                 cp.dispatch_workgroups(gx_flare, gy_flare, 1);
 
-                cp.set_pipeline(&self.pipe_blur);
-                cp.set_bind_group(0, &self.bg_flare_bx, &[]);
-                cp.dispatch_workgroups(gx_flare, gy_flare, 1);
+                cp.set_pipeline(&self.pipe_horiz_down);
+                for lvl in 0..4 {
+                    let (dw, dh) = self.flare_mip_dims[lvl + 1];
+                    cp.set_bind_group(0, &self.bg_flare_down[lvl], &[]);
+                    cp.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+                }
 
-                cp.set_bind_group(0, &self.bg_flare_by, &[]);
-                cp.dispatch_workgroups(gx_flare, gy_flare, 1);
+                cp.set_pipeline(&self.pipe_horiz_up);
+                for lvl in (0..4).rev() {
+                    let (dw, dh) = self.flare_mip_dims[lvl];
+                    cp.set_bind_group(0, &self.bg_flare_up[lvl], &[]);
+                    cp.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+                }
 
                 cp.set_pipeline(&self.pipe_add);
                 cp.set_bind_group(0, &self.bg_flare_add[s], &[]);
                 cp.dispatch_workgroups(gx_full, gy_full, 1);
                 cur_is_a = !cur_is_a;
             }
+        }
+
+        // Composite 2D HDR-space vector/text layers (space="hdr") AFTER background bloom/flare
+        if !prepared_comp_layers.is_empty() && self.compositor.is_some() {
+            let dst_hdr = if cur_is_a { &self.hdr_a } else { &self.hdr_b };
+            let mut comp = self.compositor.take().unwrap();
+            for (slot_idx, cl, prep) in &prepared_comp_layers {
+                if !cl.visible {
+                    continue;
+                }
+                if matches!(cl.layer, Layer::Rect { .. } | Layer::Text { .. } | Layer::Svg { .. }) {
+                    if cl.space == CompositeSpace::Display {
+                        continue;
+                    }
+                    if let Some((key, uni)) = prep {
+                        let matte_ref = cl.matte.as_ref().and_then(|(tgt, mode)| {
+                            prepared_by_id
+                                .get(tgt)
+                                .map(|(mk, mu)| (mk.as_str(), *mode, mu))
+                        });
+                        comp.record_vector_composite(
+                            &self.device,
+                            &self.queue,
+                            &mut enc,
+                            dst_hdr,
+                            self.width,
+                            self.height,
+                            *slot_idx,
+                            key,
+                            *uni,
+                            matte_ref,
+                        );
+                    }
+                }
+            }
+            self.compositor = Some(comp);
+        }
+
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kine_post_grade"),
+                timestamp_writes: None,
+            });
 
             if self.scene.post_fx.vignette.is_some() {
                 let s = if cur_is_a { 0 } else { 1 };
@@ -1109,7 +1508,7 @@ impl GargantuaEngine {
                 cur_is_a = !cur_is_a;
             }
 
-            // Composite cached text / SVG overlays onto current active HDR buffer before tonemap
+            // Composite cached legacy text / SVG overlays
             let ov_idx = if cur_is_a { 0 } else { 1 };
             for (key, rw, rh) in &active_overlays {
                 if let Some(entry) = self.overlay_cache.get(key) {
@@ -1119,23 +1518,67 @@ impl GargantuaEngine {
                 }
             }
 
+            if has_display_layers {
+                cp.set_pipeline(&self.pipe_tonemap_display);
+                cp.set_bind_group(0, &self.bg_tm_display[ov_idx], &[]);
+                cp.dispatch_workgroups(gx_full, gy_full, 1);
+                cur_is_a = !cur_is_a;
+            } else {
+                cp.set_pipeline(&self.pipe_tonemap);
+                cp.set_bind_group(0, &self.bg_tonemap[ov_idx], &[]);
+                cp.dispatch_workgroups(gx_full, gy_full, 1);
+            }
+        }
+
+        if has_display_layers && self.compositor.is_some() {
+            let dst_hdr = if cur_is_a { &self.hdr_a } else { &self.hdr_b };
+            let mut comp = self.compositor.take().unwrap();
+            for (slot_idx, cl, prep) in prepared_comp_layers {
+                if !cl.visible || cl.space != CompositeSpace::Display {
+                    continue;
+                }
+                if matches!(
+                    cl.layer,
+                    Layer::Rect { .. }
+                        | Layer::Text { .. }
+                        | Layer::Svg { .. }
+                        | Layer::Image { .. }
+                        | Layer::Video { .. }
+                ) {
+                    if let Some((key, uni)) = prep {
+                        let matte_ref = cl.matte.as_ref().and_then(|(tgt, mode)| {
+                            prepared_by_id
+                                .get(tgt)
+                                .map(|(mk, mu)| (mk.as_str(), *mode, mu))
+                        });
+                        comp.record_vector_composite(
+                            &self.device,
+                            &self.queue,
+                            &mut enc,
+                            dst_hdr,
+                            self.width,
+                            self.height,
+                            slot_idx,
+                            &key,
+                            uni,
+                            matte_ref,
+                        );
+                    }
+                }
+            }
+            self.compositor = Some(comp);
+
+            let pk_idx = if cur_is_a { 0 } else { 1 };
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kine_pack_display"),
+                timestamp_writes: None,
+            });
             cp.set_pipeline(&self.pipe_tonemap);
-            cp.set_bind_group(0, &self.bg_tonemap[ov_idx], &[]);
+            cp.set_bind_group(0, &self.bg_tonemap_pack_only[pk_idx], &[]);
             cp.dispatch_workgroups(gx_full, gy_full, 1);
         }
 
-        enc.copy_buffer_to_buffer(&self.pack_out, 0, &self.staging[slot], 0, self.pack_bytes);
-        self.queue.submit(Some(enc.finish()));
-
-        self.staging_state[slot].store(0, Ordering::Release);
-        let state_flag = self.staging_state[slot].clone();
-        self.staging[slot]
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                state_flag.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
-            });
-        // Progress GPU queue & pending readbacks non-blockingly while queuing next slot
-        self.device.poll(wgpu::Maintain::Poll);
+        enc
     }
 
     pub fn read_slot_into(&mut self, slot: usize, dst: &mut Vec<u8>) {

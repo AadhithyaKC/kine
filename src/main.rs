@@ -1,15 +1,21 @@
+mod anim;
+mod audio;
+mod compositor;
 mod diff;
 mod engine;
 mod export;
 mod lut;
 mod mcp;
+mod media;
 mod parser;
 mod particles;
+mod preview;
 mod rng;
 mod scene;
 mod svg;
 mod text;
 mod uniforms;
+mod video;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -44,8 +50,9 @@ enum Commands {
         #[arg(long, default_value_t = 60)]
         frames: usize,
     },
-    /// Render Gargantua directly to MP4/WebM via async double-buffered FFmpeg pipe
+    /// Render directly to MP4/WebM via async double-buffered FFmpeg pipe
     RenderVideo {
+        script: Option<PathBuf>,
         #[arg(long, default_value = "1920x1080")]
         res: String,
         #[arg(long, default_value_t = 60.0)]
@@ -63,6 +70,8 @@ enum Commands {
         #[arg(long)]
         tonemap: Option<String>,
         #[arg(long)]
+        exposure: Option<f32>,
+        #[arg(long)]
         bloom_streak: Option<f32>,
         #[arg(long)]
         particles: Option<u32>,
@@ -70,8 +79,10 @@ enum Commands {
         motion_blur_samples: Option<u32>,
         #[arg(long)]
         shutter_angle: Option<f32>,
-        #[arg(long, default_value = "black-hole")]
-        scene: String,
+        #[arg(long)]
+        scene: Option<String>,
+        #[arg(long = "var")]
+        vars: Vec<String>,
         #[arg(long, default_value = "out.mp4")]
         out: PathBuf,
     },
@@ -97,6 +108,8 @@ enum Commands {
         #[arg(long)]
         tonemap: Option<String>,
         #[arg(long)]
+        exposure: Option<f32>,
+        #[arg(long)]
         bloom_streak: Option<f32>,
         #[arg(long)]
         particles: Option<u32>,
@@ -104,12 +117,30 @@ enum Commands {
         motion_blur_samples: Option<u32>,
         #[arg(long)]
         shutter_angle: Option<f32>,
-        #[arg(long, default_value = "black-hole")]
-        scene: String,
+        #[arg(long)]
+        scene: Option<String>,
         #[arg(long = "var")]
         vars: Vec<String>,
         #[arg(long, default_value = "out.png")]
         out: PathBuf,
+    },
+    /// Open interactive GPU live-preview window with file hot-reload
+    Preview {
+        script: PathBuf,
+        #[arg(long, default_value = "1280x720")]
+        res: String,
+        #[arg(long)]
+        dur: Option<f32>,
+        #[arg(long)]
+        fps: Option<f32>,
+        #[arg(long)]
+        tonemap: Option<String>,
+        #[arg(long)]
+        exposure: Option<f32>,
+        #[arg(long)]
+        bloom_streak: Option<f32>,
+        #[arg(long, hide = true)]
+        smoke_frames: Option<u32>,
     },
     /// Compare two PNG images with perceptual SSIM and PSNR
     Diff {
@@ -203,7 +234,13 @@ pub fn apply_render_flags(
         scene.comp.shutter_angle = sa.clamp(0.0, 720.0);
     }
     if let Some(sc_name) = shader_scene {
-        scene.comp.shader_scene = parse_shader_scene(sc_name)?;
+        let parsed_sh = parse_shader_scene(sc_name)?;
+        scene.comp.shader_scene = parsed_sh;
+        for cl in &mut scene.composite_layers {
+            if let compositor::Layer::Shader { ref mut scene } = cl.layer {
+                *scene = parsed_sh;
+            }
+        }
     }
     Ok(scene)
 }
@@ -332,6 +369,7 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::RenderVideo {
+            script,
             res,
             fps,
             dur,
@@ -340,33 +378,57 @@ fn run() -> Result<(), String> {
             cq,
             bit_depth,
             tonemap,
+            exposure,
             bloom_streak,
             particles,
             motion_blur_samples,
             shutter_angle,
             scene,
+            vars,
             out,
         } => {
             let (mut w, mut h) = parse_res(&res)?;
             w += w % 2;
             h += h % 2;
-            let parsed_scene = parse_shader_scene(&scene)?;
-            let base = match parsed_scene {
-                ShaderScene::Monolith => Scene::default_monolith(w, h, fps.max(1.0), dur.max(0.01)),
-                ShaderScene::Ocean => Scene::default_ocean(w, h, fps.max(1.0), dur.max(0.01)),
-                ShaderScene::BlackHole => Scene::default_gargantua(w, h, fps.max(1.0), dur.max(0.01)),
-            };
             let eff_bd = bit_depth;
-            let scene_obj = apply_render_flags(
-                base,
-                Some(eff_bd),
-                tonemap.as_deref(),
-                bloom_streak,
-                particles,
-                motion_blur_samples,
-                shutter_angle,
-                Some(scene.as_str()),
-            )?;
+            let mut scene_obj = if let Some(ref script_path) = script {
+                let overrides = parse_var_flags(&vars)?;
+                let parsed = parse_kinet_file(script_path, &overrides)?;
+                let res_str = format!("{w}x{h}");
+                let sc_cli = apply_cli_overrides(parsed, Some(&res_str), Some(fps), Some(dur), true)?;
+                apply_render_flags(
+                    sc_cli,
+                    Some(eff_bd),
+                    tonemap.as_deref(),
+                    bloom_streak,
+                    particles,
+                    motion_blur_samples,
+                    shutter_angle,
+                    scene.as_deref(),
+                )?
+            } else {
+                let sc_name = scene.as_deref().unwrap_or("black-hole");
+                let parsed_scene = parse_shader_scene(sc_name)?;
+                let base = match parsed_scene {
+                    ShaderScene::Monolith => Scene::default_monolith(w, h, fps.max(1.0), dur.max(0.01)),
+                    ShaderScene::Ocean => Scene::default_ocean(w, h, fps.max(1.0), dur.max(0.01)),
+                    ShaderScene::BlackHole => Scene::default_gargantua(w, h, fps.max(1.0), dur.max(0.01)),
+                };
+                apply_render_flags(
+                    base,
+                    Some(eff_bd),
+                    tonemap.as_deref(),
+                    bloom_streak,
+                    particles,
+                    motion_blur_samples,
+                    shutter_angle,
+                    Some(sc_name),
+                )?
+            };
+            if let Some(ev) = exposure {
+                scene_obj.comp.exposure_ev = ev;
+            }
+            scene_obj.validate_and_load_media()?;
             let mut engine = GargantuaEngine::from_scene(scene_obj);
             let stats = export_video_async(&mut engine, &out, &codec, crf, cq)?;
             println!(
@@ -395,6 +457,7 @@ fn run() -> Result<(), String> {
             cq,
             bit_depth,
             tonemap,
+            exposure,
             bloom_streak,
             particles,
             motion_blur_samples,
@@ -412,7 +475,7 @@ fn run() -> Result<(), String> {
             let parsed = parse_kinet_file(&script, &overrides)?;
             let eff_bit_depth = if is_png { Some(8) } else { bit_depth };
             let scene_cli = apply_cli_overrides(parsed, res.as_deref(), fps, dur, !is_png)?;
-            let scene_obj = apply_render_flags(
+            let mut scene_obj = apply_render_flags(
                 scene_cli,
                 eff_bit_depth,
                 tonemap.as_deref(),
@@ -420,8 +483,12 @@ fn run() -> Result<(), String> {
                 particles,
                 motion_blur_samples,
                 shutter_angle,
-                Some(scene.as_str()),
+                scene.as_deref(),
             )?;
+            if let Some(ev) = exposure {
+                scene_obj.comp.exposure_ev = ev;
+            }
+            scene_obj.validate_and_load_media()?;
             let (w, h, eff_fps, out_bd) = (
                 scene_obj.comp.w,
                 scene_obj.comp.h,
@@ -459,6 +526,27 @@ fn run() -> Result<(), String> {
                     stats.effective_fps
                 );
             }
+        }
+        Commands::Preview {
+            script,
+            res,
+            dur,
+            fps,
+            tonemap,
+            exposure,
+            bloom_streak,
+            smoke_frames,
+        } => {
+            preview::run_preview(preview::PreviewConfig {
+                script,
+                res,
+                dur,
+                fps,
+                tonemap,
+                exposure,
+                bloom_streak,
+                smoke_frames,
+            })?;
         }
         Commands::Diff {
             ref_path,

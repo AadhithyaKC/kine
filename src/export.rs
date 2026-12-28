@@ -1,11 +1,12 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
 use crate::engine::{GargantuaEngine, RING_SLOTS};
+use crate::media::resolve_media_path;
 
 pub struct ExportStats {
     pub frames: usize,
@@ -131,6 +132,16 @@ pub fn export_video_async(
     let cq_str = cq.to_string();
     let in_pix_fmt = if bit_depth == 10 { "rgba64le" } else { "rgba" };
 
+    let audio_input: Option<(PathBuf, f64, f32)> = if let Some(ref acfg) = engine.scene.audio {
+        let p = match acfg.resolved_path {
+            Some(ref rp) => rp.clone(),
+            None => resolve_media_path(Path::new(&engine.scene.base_dir), &acfg.path)?,
+        };
+        Some((p, acfg.offset, acfg.volume))
+    } else {
+        None
+    };
+
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-f".into(),
@@ -144,6 +155,15 @@ pub fn export_video_async(
         "-i".into(),
         "pipe:0".into(),
     ];
+
+    if let Some((ref apath, offset, _)) = audio_input {
+        if offset < -1e-4 {
+            args.extend(["-ss".into(), format!("{:.6}", -offset)]);
+        } else if offset > 1e-4 {
+            args.extend(["-itsoffset".into(), format!("{:.6}", offset)]);
+        }
+        args.extend(["-i".into(), apath.to_string_lossy().into_owned()]);
+    }
 
     match encoder.as_str() {
         "hevc_nvenc" | "h264_nvenc" | "av1_nvenc" => {
@@ -188,6 +208,19 @@ pub fn export_video_async(
                 crf_str,
             ]);
         }
+    }
+    if let Some((_, _, vol)) = audio_input {
+        args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]);
+        if (vol - 1.0).abs() > 1e-4 {
+            args.extend(["-filter:a".into(), format!("volume={vol:.4}")]);
+        }
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-shortest".into(),
+        ]);
     }
     args.push(out_path.to_string_lossy().into_owned());
 

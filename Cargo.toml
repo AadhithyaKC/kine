@@ -11,12 +11,18 @@ categories = ["multimedia::video", "rendering", "command-line-utilities"]
 [dependencies]
 bytemuck = { version = "1.21", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
+cosmic-text = "0.14"
 fontdue = "0.9"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+notify = "8"
 pollster = "0.4"
 serde_json = "1"
+symphonia = { version = "0.5", features = ["wav", "mp3", "pcm", "flac"] }
 tiny-skia = "0.11"
+vello = "0.5"
+vello_svg = { version = "0.7", default-features = false }
 wgpu = "24"
+winit = "0.30"
 
 [profile.release]
 opt-level = 3

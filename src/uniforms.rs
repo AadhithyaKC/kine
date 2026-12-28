@@ -136,3 +136,72 @@ pub struct OverlayUniforms {
     pub pad1: f32,
     pub pad2: f32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct CompositeUniforms {
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub rot_cos: f32,
+    pub rot_sin: f32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub opacity: f32,
+    pub blend_mode: u32,
+    pub is_srgb_u8: u32,
+    pub hdr_gain: f32,
+    pub override_rgba: [f32; 4],
+    pub matte_mode: u32,
+    pub matte_src_w: u32,
+    pub matte_src_h: u32,
+    pub matte_is_srgb_u8: u32,
+    pub matte_pos_x: f32,
+    pub matte_pos_y: f32,
+    pub matte_scale_x: f32,
+    pub matte_scale_y: f32,
+    pub matte_rot_cos: f32,
+    pub matte_rot_sin: f32,
+    pub matte_anchor_x: f32,
+    pub matte_anchor_y: f32,
+    pub matte_opacity: f32,
+    pub pad0: f32,
+    pub pad1: f32,
+    pub pad2: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BufToTexUniforms {
+    pub width: u32,
+    pub height: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BloomMipUniforms {
+    pub src_w: u32,
+    pub src_h: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BlitUniforms {
+    pub src_w: u32,
+    pub src_h: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub is_srgb_surface: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
