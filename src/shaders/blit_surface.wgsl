@@ -55,7 +55,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let c10 = load_u8(x1, y0);
     let c01 = load_u8(x0, y1);
     let c11 = load_u8(x1, y1);
-    let rgb = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+    var rgb = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+
+    // Optional Reels/Shorts/TikTok UI safe-zone preview overlay (u.pad0 != 0u)
+    if (u.pad0 != 0u) {
+        let top_band = in.uv.y < 0.14;
+        let bot_band = in.uv.y > 0.80;
+        let right_band = in.uv.x > 0.85 && !top_band && !bot_band;
+        if (top_band || bot_band || right_band) {
+            rgb = mix(rgb, vec3<f32>(0.02, 0.04, 0.08), 0.35);
+        }
+        let px = 1.5 / max(1.0, f32(u.dst_w));
+        let py = 1.5 / max(1.0, f32(u.dst_h));
+        let on_top = abs(in.uv.y - 0.14) < py;
+        let on_bot = abs(in.uv.y - 0.80) < py;
+        let on_right = abs(in.uv.x - 0.85) < px && in.uv.y >= 0.14 && in.uv.y <= 0.80;
+        if (on_top || on_bot || on_right) {
+            rgb = mix(rgb, vec3<f32>(0.22, 0.74, 0.97), 0.75);
+        }
+    }
+
     let out_rgb = select(rgb, srgb_to_linear(rgb), u.is_srgb_surface != 0u);
     return vec4<f32>(out_rgb, 1.0);
 }

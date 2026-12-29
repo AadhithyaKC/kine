@@ -1052,6 +1052,7 @@ dependencies = [
  "cosmic-text",
  "fontdue",
  "image",
+ "naga",
  "notify",
  "pollster",
  "serde_json",

@@ -1,3 +1,4 @@
+// kine-mrt: bg=bg_starfield, subject=singularity, emission=accretion_disk
 struct BHUniforms {
     width: u32,
     height: u32,
@@ -23,6 +24,18 @@ struct BHUniforms {
 
 @group(0) @binding(0) var<uniform> u: BHUniforms;
 @group(0) @binding(1) var<storage, read_write> dst_buf: array<vec4<f32>>;
+
+struct MrtOut {
+    @location(0) bg: vec4<f32>,
+    @location(1) subject: vec4<f32>,
+    @location(2) emission: vec4<f32>,
+};
+
+fn sanitize_bh(c: vec3<f32>) -> vec3<f32> {
+    let is_bad = any(!(c == c)) || any(abs(c) > vec3<f32>(1e4));
+    let safe_col = select(c, vec3<f32>(0.0), is_bad);
+    return clamp(safe_col, vec3<f32>(0.0), vec3<f32>(64.0));
+}
 
 // --- Procedural Hashing, fBm & Periodic Polar Cellular Voronoi ---
 
@@ -397,4 +410,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     dst_buf[gid.y * u.width + gid.x] = vec4<f32>(col, 1.0);
+}
+
+@fragment
+fn fs_mrt(@builtin(position) frag_pos: vec4<f32>) -> MrtOut {
+    let gx = min(u32(max(frag_pos.x, 0.0)), max(u.width, 1u) - 1u);
+    let gy = min(u32(max(frag_pos.y, 0.0)), max(u.height, 1u) - 1u);
+
+    let aspect = f32(u.width) / max(1.0, f32(u.height));
+    let uvx = ((f32(gx) / max(1.0, f32(u.width - 1u))) * 2.0 - 1.0) * aspect;
+    let uvy = -((f32(gy) / max(1.0, f32(u.height - 1u))) * 2.0 - 1.0);
+
+    var p = u.cam_pos.xyz;
+    let fov_tan = u.cam_pos.w;
+    var d = normalize(u.cam_fwd.xyz + u.cam_right.xyz * (uvx * fov_tan) + u.cam_up.xyz * (uvy * fov_tan));
+
+    let rs = max(0.2, u.mass);
+    let horizon_r = rs;
+    let r_isco = 3.0 * rs;
+    let r_out = max(14.0 * rs, u.disk_outer * rs);
+    let max_escape_r = max(u.cam_dist, length(p)) * 2.4 + 16.0;
+    let max_steps = max(u.steps, 200u);
+
+    let h_vec = cross(p, d);
+    let h2 = dot(h_vec, h_vec);
+
+    var col = vec3<f32>(0.0);
+    var trans: f32 = 1.0;
+    var captured = false;
+    var r_min: f32 = 1e6;
+
+    for (var i: u32 = 0u; i < max_steps; i = i + 1u) {
+        let r2 = dot(p, p);
+        let r = sqrt(r2);
+        r_min = min(r_min, r);
+
+        if (r <= horizon_r) {
+            captured = true;
+            break;
+        }
+        if (r > max_escape_r && dot(p, d) > 0.0) {
+            break;
+        }
+
+        let dt = clamp(0.055 * (r - horizon_r * 0.45), 0.018, 0.55);
+
+        let a0 = geodesic_accel(p, h2, rs);
+        let p_mid = p + d * (0.5 * dt);
+        let d_mid = normalize(d + a0 * (0.5 * dt));
+        let a_mid = geodesic_accel(p_mid, h2, rs);
+        let p_next = p + d_mid * dt;
+        let d_next = normalize(d + a_mid * dt);
+
+        let near_slab = (abs(p.y) < 0.42 || abs(p_next.y) < 0.42 || p.y * p_next.y <= 0.0);
+        if (trans >= 0.015 && near_slab && r < r_out + 2.0) {
+            let sub_n: u32 = 6u;
+            let ds = dt / f32(sub_n);
+            for (var s: u32 = 0u; s < sub_n; s = s + 1u) {
+                let frac = (f32(s) + 0.5) / f32(sub_n);
+                let ps = mix(p, p_next, frac);
+                sample_disk(ps, d_mid, ds, rs, r_isco, r_out, &col, &trans);
+            }
+        }
+
+        p = p_next;
+        d = d_next;
+    }
+
+    let bg_rgb = lensed_background(d, u.bg_mode);
+    // Smoothly feather the photon-sphere shadow rim over escaping grazing geodesics.
+    let subj_alpha = select(smoothstep(horizon_r * 2.45, horizon_r * 1.50, r_min), 1.0, captured);
+
+    var out: MrtOut;
+    out.bg = vec4<f32>(sanitize_bh(bg_rgb), 1.0);
+    out.subject = vec4<f32>(0.0, 0.0, 0.0, clamp(subj_alpha, 0.0, 1.0));
+    out.emission = vec4<f32>(sanitize_bh(col), 1.0);
+    return out;
 }

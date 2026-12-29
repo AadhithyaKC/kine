@@ -9,8 +9,9 @@ use crate::compositor::{
 };
 use crate::scene::{
     parse_hex_rgba_f32, AnamorphicFlareConfig, AudioConfig, BlackHoleConfig, CameraConfig,
-    CompConfig, EaseKind, FilmGrainConfig, HdrBloomConfig, Keyframe, LutConfig, ParticlesConfig,
-    PostFxConfig, ScalarTrack, Scene, ShaderScene, SvgLayerMeta, TextLayerMeta, VignetteConfig,
+    CompConfig, EaseKind, FilmGrainConfig, HdrBloomConfig, Keyframe, LutConfig, OutputDefaults,
+    ParticlesConfig, PostFxConfig, ScalarTrack, Scene, ShaderCameraPreset, ShaderLayerConfig, ShaderScene,
+    SvgLayerMeta, TextLayerMeta, VignetteConfig,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -673,8 +674,10 @@ impl Parser {
 
     fn parse_scene(&mut self, base_dir: &str) -> Result<Scene, String> {
         let mut comp: Option<CompConfig> = None;
+        let mut output_defaults = OutputDefaults::default();
         let mut top_exposure_ev: Option<f32> = None;
         let mut black_hole: Option<BlackHoleConfig> = None;
+        let mut shader_config: Option<ShaderLayerConfig> = None;
         let mut camera: Option<CameraConfig> = None;
         let mut post_fx = PostFxConfig::default();
         let mut audio: Option<AudioConfig> = None;
@@ -699,6 +702,31 @@ impl Parser {
                 TokKind::Ident(kw) if kw == "particles" => {
                     let call = self.parse_call()?;
                     particles = Some(parse_particles_call(&call));
+                }
+                TokKind::Ident(kw) if kw == "output" => {
+                    let call = self.parse_call()?;
+                    if let Some(e) = call.kwargs.get("aspect") {
+                        let s = expr_to_string(e);
+                        if !s.trim().is_empty() {
+                            output_defaults.aspect = Some(s);
+                        }
+                    }
+                    if let Some(e) = call.kwargs.get("res").or_else(|| call.kwargs.get("preset")) {
+                        let s = expr_to_string(e);
+                        if !s.trim().is_empty() {
+                            output_defaults.res = Some(s);
+                        }
+                    }
+                    if let Some(v) = call.kwargs.get("fps").and_then(expr_to_f32) {
+                        if v.is_finite() && v > 0.0 {
+                            output_defaults.fps = Some(v);
+                        }
+                    }
+                    if let Some(v) = call.kwargs.get("dur").and_then(expr_to_f32) {
+                        if v.is_finite() && v > 0.0 {
+                            output_defaults.dur = Some(v);
+                        }
+                    }
                 }
                 TokKind::Ident(kw) if kw == "audio" => {
                     let call = self.parse_call()?;
@@ -728,6 +756,49 @@ impl Parser {
                             offset,
                             volume,
                         });
+                    }
+                }
+                TokKind::Ident(kw) if kw == "shader" => {
+                    let call = self.parse_call()?;
+                    let wgsl_path = call
+                        .kwargs
+                        .get("path")
+                        .or_else(|| call.kwargs.get("wgsl"))
+                        .or_else(|| call.kwargs.get("src"))
+                        .map(expr_to_string);
+                    if let Some(p) = wgsl_path {
+                        let exp = call.kwargs.get("exposure").and_then(expr_to_f32).unwrap_or(1.0);
+                        let optics = matches!(call.kwargs.get("optics"), Some(Expr::Bool(true)));
+                        if let Some(ref mut c) = comp {
+                            c.shader_scene = ShaderScene::Custom;
+                        }
+                        shader_config = Some(ShaderLayerConfig {
+                            wgsl_path: Some(p),
+                            wgsl_source: None,
+                            exposure: exp,
+                            camera_preset: ShaderCameraPreset::Default,
+                            enable_optics: optics,
+                        });
+                    } else {
+                        let sc_name = call
+                            .kwargs
+                            .get("scene")
+                            .or_else(|| call.args.first())
+                            .map(expr_to_string)
+                            .unwrap_or_else(|| "black-hole".to_string());
+                        let sh = match sc_name.trim().to_ascii_lowercase().as_str() {
+                            "monolith" => ShaderScene::Monolith,
+                            "ocean" => ShaderScene::Ocean,
+                            _ => ShaderScene::BlackHole,
+                        };
+                        if let Some(ref mut c) = comp {
+                            c.shader_scene = sh;
+                        }
+                        let mut scfg = ShaderLayerConfig::for_builtin(sh);
+                        if let Some(exp) = call.kwargs.get("exposure").and_then(expr_to_f32) {
+                            scfg.exposure = exp;
+                        }
+                        shader_config = Some(scfg);
                     }
                 }
                 TokKind::Ident(kw) if kw == "camera" => {
@@ -806,6 +877,7 @@ impl Parser {
                         cfg.shutter_angle = v.clamp(0.0, 720.0);
                     }
                     cfg.design_w = cfg.w;
+                    cfg.design_h = cfg.h;
                     self.comp_dur = cfg.dur;
                     comp = Some(cfg);
                 }
@@ -841,21 +913,46 @@ impl Parser {
                         match m.name.as_str() {
                             "shader" | "monolith" | "ocean" => {
                                 uses_compositor = true;
-                                let sc_name = if m.name == "monolith" {
-                                    "monolith".to_string()
-                                } else if m.name == "ocean" {
-                                    "ocean".to_string()
+                                let wgsl_path = m
+                                    .kwargs
+                                    .get("path")
+                                    .or_else(|| m.kwargs.get("wgsl"))
+                                    .or_else(|| m.kwargs.get("src"))
+                                    .map(expr_to_string);
+                                let sh = if let Some(p) = wgsl_path {
+                                    let exp = m.kwargs.get("exposure").and_then(expr_to_f32).unwrap_or(1.0);
+                                    let optics = matches!(m.kwargs.get("optics"), Some(Expr::Bool(true)));
+                                    shader_config = Some(ShaderLayerConfig {
+                                        wgsl_path: Some(p),
+                                        wgsl_source: None,
+                                        exposure: exp,
+                                        camera_preset: ShaderCameraPreset::Default,
+                                        enable_optics: optics,
+                                    });
+                                    ShaderScene::Custom
                                 } else {
-                                    m.kwargs
-                                        .get("scene")
-                                        .or_else(|| m.args.first())
-                                        .map(expr_to_string)
-                                        .unwrap_or_else(|| "black-hole".to_string())
-                                };
-                                let sh = match sc_name.trim().to_ascii_lowercase().as_str() {
-                                    "monolith" => ShaderScene::Monolith,
-                                    "ocean" => ShaderScene::Ocean,
-                                    _ => ShaderScene::BlackHole,
+                                    let sc_name = if m.name == "monolith" {
+                                        "monolith".to_string()
+                                    } else if m.name == "ocean" {
+                                        "ocean".to_string()
+                                    } else {
+                                        m.kwargs
+                                            .get("scene")
+                                            .or_else(|| m.args.first())
+                                            .map(expr_to_string)
+                                            .unwrap_or_else(|| "black-hole".to_string())
+                                    };
+                                    let sh = match sc_name.trim().to_ascii_lowercase().as_str() {
+                                        "monolith" => ShaderScene::Monolith,
+                                        "ocean" => ShaderScene::Ocean,
+                                        _ => ShaderScene::BlackHole,
+                                    };
+                                    let mut scfg = ShaderLayerConfig::for_builtin(sh);
+                                    if let Some(exp) = m.kwargs.get("exposure").and_then(expr_to_f32) {
+                                        scfg.exposure = exp;
+                                    }
+                                    shader_config = Some(scfg);
+                                    sh
                                 };
                                 if let Some(ref mut c) = comp {
                                     c.shader_scene = sh;
@@ -1763,10 +1860,15 @@ impl Parser {
         } else {
             composite_layers.clear();
         }
+        if black_hole.is_some() && shader_config.is_none() {
+            shader_config = Some(ShaderLayerConfig::for_builtin(ShaderScene::BlackHole));
+        }
         Ok(Scene {
             base_dir: base_dir.to_string(),
             comp: comp_cfg,
+            output_defaults,
             black_hole,
+            shader_config,
             camera,
             post_fx,
             audio,
@@ -2194,5 +2296,24 @@ layer("card") {
         assert_eq!(card.reactive[1].mode, crate::audio::ReactiveMode::Add);
         assert_eq!(card.reactive[2].prop, crate::audio::ReactiveProp::Hdr);
         assert_eq!(card.reactive[2].mode, crate::audio::ReactiveMode::Replace);
+    }
+
+    #[test]
+    fn parses_custom_wgsl_shader_layer_config() {
+        let src = r##"
+comp(w=1280, h=720, fps=60, dur=2.0, tonemap="agx")
+layer("plasma_bg") {
+    shader(path="shaders/plasma.wgsl", exposure=1.4, optics=true)
+    anchor("top_left")
+    pos(0, 0)
+}
+"##;
+        let sc = parse_kinet(src, &HashMap::new()).expect("parse custom wgsl");
+        assert_eq!(sc.comp.shader_scene, crate::scene::ShaderScene::Custom);
+        let scfg = sc.shader_config.as_ref().expect("shader_config");
+        assert_eq!(scfg.wgsl_path.as_deref(), Some("shaders/plasma.wgsl"));
+        assert!((scfg.exposure - 1.4).abs() < 1e-5);
+        assert!(scfg.enable_optics);
+        assert_eq!(scfg.camera_preset, crate::scene::ShaderCameraPreset::Default);
     }
 }

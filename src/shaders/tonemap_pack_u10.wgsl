@@ -88,7 +88,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         src_rgb.b = sample_hdr_uv(uv - shift).b;
     }
     if (u.halation > 1e-5) {
-        let rad = max(2.5, 4.5 * (f32(u.height) / 1080.0));
+        let rad = max(2.5, 4.5 * (min(f32(u.width), f32(u.height)) / 1080.0));
         var hal_sum = 0.0;
         var dirs = array<vec2<f32>, 8>(
             vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0),

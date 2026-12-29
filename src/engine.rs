@@ -10,9 +10,13 @@ use wgpu::util::DeviceExt;
 
 use crate::compositor::{CompositeLayer, CompositeSpace, GpuCompositor, Layer};
 use crate::lut::{parse_cube_lut, CubeLut};
+use crate::media::resolve_media_path;
+use crate::mrt::{inspect_wgsl_mrt, MrtSpec};
 use crate::particles::ParticleSystem;
 use crate::rng::seed_key;
-use crate::scene::{parse_hex_rgba_f32, BlackHoleConfig, CameraConfig, Scene, ShaderScene};
+use crate::scene::{
+    parse_hex_rgba_f32, BlackHoleConfig, CameraConfig, Scene, ShaderCameraPreset, ShaderScene,
+};
 use crate::svg::rasterize_svg_layer;
 use crate::text::{rasterize_text_layer, FontCache, RasterizedOverlay};
 use crate::uniforms::{
@@ -38,6 +42,8 @@ const TONEMAP_PACK_U8_WGSL: &str = include_str!("shaders/tonemap_pack_u8.wgsl");
 const TONEMAP_PACK_U10_WGSL: &str = include_str!("shaders/tonemap_pack_u10.wgsl");
 const MOTION_ACCUM_WGSL: &str = include_str!("shaders/motion_accum.wgsl");
 const MOTION_RESOLVE_WGSL: &str = include_str!("shaders/motion_resolve.wgsl");
+const VS_FULLSCREEN_WGSL: &str = include_str!("shaders/vs_fullscreen.wgsl");
+const MRT_TONEMAP_PACK_WGSL: &str = include_str!("shaders/mrt_tonemap_pack.wgsl");
 
 pub const RING_SLOTS: usize = 3;
 
@@ -46,6 +52,247 @@ struct CachedOverlayGpu {
     src_buf: wgpu::Buffer,
     u_buf: wgpu::Buffer,
     bg_ab: [wgpu::BindGroup; 2],
+}
+
+struct MrtRunner {
+    render_pipe: wgpu::RenderPipeline,
+    bh_bg: wgpu::BindGroup,
+    _tex_bg: wgpu::Texture,
+    _tex_subj: wgpu::Texture,
+    _tex_emit: wgpu::Texture,
+    view_bg: wgpu::TextureView,
+    view_subj: wgpu::TextureView,
+    view_emit: wgpu::TextureView,
+    pack_pipe_u8: wgpu::ComputePipeline,
+    pack_pipe_u10: wgpu::ComputePipeline,
+    _u_pack_bg: wgpu::Buffer,
+    _u_pack_subj: wgpu::Buffer,
+    _u_pack_emit: wgpu::Buffer,
+    bg_pack_bg_u8: wgpu::BindGroup,
+    bg_pack_subj_u8: wgpu::BindGroup,
+    bg_pack_emit_u8: wgpu::BindGroup,
+    bg_pack_bg_u10: wgpu::BindGroup,
+    bg_pack_subj_u10: wgpu::BindGroup,
+    bg_pack_emit_u10: wgpu::BindGroup,
+    pack_out_bg: wgpu::Buffer,
+    pack_out_subj: wgpu::Buffer,
+    pack_out_emit: wgpu::Buffer,
+    staging_bg: wgpu::Buffer,
+    staging_subj: wgpu::Buffer,
+    staging_emit: wgpu::Buffer,
+}
+
+impl MrtRunner {
+    fn new(
+        device: &wgpu::Device,
+        shader_wgsl: &str,
+        u_bh: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        scene: &Scene,
+    ) -> Self {
+        let vs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vs_fullscreen"),
+            source: wgpu::ShaderSource::Wgsl(VS_FULLSCREEN_WGSL.into()),
+        });
+        let fs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fs_mrt"),
+            source: wgpu::ShaderSource::Wgsl(shader_wgsl.into()),
+        });
+        let target_state = wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba16Float,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let render_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mrt_render_pipe"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &vs_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs_mod,
+                entry_point: Some("fs_mrt"),
+                targets: &[
+                    Some(target_state.clone()),
+                    Some(target_state.clone()),
+                    Some(target_state),
+                ],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let bh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mrt_bh_bg"),
+            layout: &render_pipe.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: u_bh.as_entire_binding(),
+            }],
+        });
+
+        let make_mrt_tex = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (tex_bg, view_bg) = make_mrt_tex("mrt_tex_bg");
+        let (tex_subj, view_subj) = make_mrt_tex("mrt_tex_subj");
+        let (tex_emit, view_emit) = make_mrt_tex("mrt_tex_emit");
+
+        let pack_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mrt_tonemap_pack"),
+            source: wgpu::ShaderSource::Wgsl(MRT_TONEMAP_PACK_WGSL.into()),
+        });
+        let pack_pipe_u8 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("mrt_pack_u8"),
+            layout: None,
+            module: &pack_mod,
+            entry_point: Some("main_u8"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let pack_pipe_u10 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("mrt_pack_u10"),
+            layout: None,
+            module: &pack_mod,
+            entry_point: Some("main_u10"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let eff_exposure = scene.comp.exposure * 2.0f32.powf(scene.comp.exposure_ev);
+        let mk_uni = |label: &str, pad2: u32| {
+            make_uniform_buf(
+                device,
+                label,
+                &TonemapPackUniforms {
+                    width,
+                    height,
+                    mode: scene.comp.tonemap,
+                    exposure: eff_exposure,
+                    is_linear: if scene.comp.linear_color { 1 } else { 0 },
+                    halation: 0.0,
+                    ca_strength: 0.0,
+                    pad2,
+                },
+            )
+        };
+        let u_pack_bg = mk_uni("u_mrt_pack_bg", 0);
+        let u_pack_subj = mk_uni("u_mrt_pack_subj", 1);
+        let u_pack_emit = mk_uni("u_mrt_pack_emit", 2);
+
+        let max_pack_bytes = (width as u64) * (height as u64) * 8;
+        let mk_pack = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: max_pack_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let pack_out_bg = mk_pack("mrt_pack_out_bg");
+        let pack_out_subj = mk_pack("mrt_pack_out_subj");
+        let pack_out_emit = mk_pack("mrt_pack_out_emit");
+
+        let mk_stg = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: max_pack_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let staging_bg = mk_stg("mrt_staging_bg");
+        let staging_subj = mk_stg("mrt_staging_subj");
+        let staging_emit = mk_stg("mrt_staging_emit");
+
+        let mk_pack_bg = |pipe: &wgpu::ComputePipeline,
+                          label: &str,
+                          u: &wgpu::Buffer,
+                          tv: &wgpu::TextureView,
+                          dst: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(tv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+
+        let bg_pack_bg_u8 = mk_pack_bg(&pack_pipe_u8, "bg_mrt_bg_u8", &u_pack_bg, &view_bg, &pack_out_bg);
+        let bg_pack_subj_u8 = mk_pack_bg(&pack_pipe_u8, "bg_mrt_subj_u8", &u_pack_subj, &view_subj, &pack_out_subj);
+        let bg_pack_emit_u8 = mk_pack_bg(&pack_pipe_u8, "bg_mrt_emit_u8", &u_pack_emit, &view_emit, &pack_out_emit);
+
+        let bg_pack_bg_u10 = mk_pack_bg(&pack_pipe_u10, "bg_mrt_bg_u10", &u_pack_bg, &view_bg, &pack_out_bg);
+        let bg_pack_subj_u10 = mk_pack_bg(&pack_pipe_u10, "bg_mrt_subj_u10", &u_pack_subj, &view_subj, &pack_out_subj);
+        let bg_pack_emit_u10 = mk_pack_bg(&pack_pipe_u10, "bg_mrt_emit_u10", &u_pack_emit, &view_emit, &pack_out_emit);
+
+        Self {
+            render_pipe,
+            bh_bg,
+            _tex_bg: tex_bg,
+            _tex_subj: tex_subj,
+            _tex_emit: tex_emit,
+            view_bg,
+            view_subj,
+            view_emit,
+            pack_pipe_u8,
+            pack_pipe_u10,
+            _u_pack_bg: u_pack_bg,
+            _u_pack_subj: u_pack_subj,
+            _u_pack_emit: u_pack_emit,
+            bg_pack_bg_u8,
+            bg_pack_subj_u8,
+            bg_pack_emit_u8,
+            bg_pack_bg_u10,
+            bg_pack_subj_u10,
+            bg_pack_emit_u10,
+            pack_out_bg,
+            pack_out_subj,
+            pack_out_emit,
+            staging_bg,
+            staging_subj,
+            staging_emit,
+        }
+    }
 }
 
 fn create_compute_pipeline(device: &wgpu::Device, label: &str, wgsl: &str) -> wgpu::ComputePipeline {
@@ -130,7 +377,10 @@ pub struct GargantuaEngine {
     pub scene: Scene,
     pub width: u32,
     pub height: u32,
+    pub mrt_spec: MrtSpec,
     render_scale: f32,
+    active_shader_wgsl: String,
+    mrt_runner: Option<MrtRunner>,
 
     bloom_w: u32,
     bloom_h: u32,
@@ -280,10 +530,24 @@ impl GargantuaEngine {
                 eprintln!("[kine-rs] Warning: {e}");
             }
         }
+        if let Some(ref mut scfg) = scene.shader_config {
+            if scfg.wgsl_source.is_none() {
+                if let Some(ref p) = scfg.wgsl_path {
+                    match resolve_media_path(Path::new(&scene.base_dir), p)
+                        .and_then(|res| std::fs::read_to_string(&res).map_err(|e| format!("{e}")))
+                    {
+                        Ok(src) => scfg.wgsl_source = Some(src),
+                        Err(e) => eprintln!("[kine-rs] Warning: failed to load custom shader '{p}': {e}"),
+                    }
+                }
+            }
+        }
         let width = scene.comp.w.max(1);
         let height = scene.comp.h.max(1);
 
-        let render_scale = (width as f32) / (scene.comp.design_w.max(1) as f32);
+        let scale_x = (width as f32) / (scene.comp.design_w.max(1) as f32);
+        let scale_y = (height as f32) / (scene.comp.design_h.max(1) as f32);
+        let render_scale = scale_x.min(scale_y);
         let bloom_w = (width / 2).max(2);
         let bloom_h = (height / 2).max(2);
         let mut bloom_mip_dims = [(bloom_w, bloom_h); 5];
@@ -345,12 +609,30 @@ impl GargantuaEngine {
             make_staging("staging_2"),
         ];
 
-        let (pipe_bh_label, pipe_bh_wgsl) = match scene.comp.shader_scene {
-            ShaderScene::Monolith => ("monolith", MONOLITH_WGSL),
-            ShaderScene::Ocean => ("ocean", OCEAN_WGSL),
-            ShaderScene::BlackHole => ("black_hole", BLACK_HOLE_WGSL),
+        let custom_wgsl = scene
+            .shader_config
+            .as_ref()
+            .and_then(|s| s.wgsl_source.as_deref());
+        let (pipe_bh_label, active_shader_wgsl): (&str, String) = if let Some(src) = custom_wgsl {
+            ("custom_shader", src.to_string())
+        } else {
+            let (lbl, wgsl) = match scene.comp.shader_scene {
+                ShaderScene::Monolith => ("monolith", MONOLITH_WGSL),
+                ShaderScene::Ocean => ("ocean", OCEAN_WGSL),
+                ShaderScene::BlackHole | ShaderScene::Custom => ("black_hole", BLACK_HOLE_WGSL),
+            };
+            (lbl, wgsl.to_string())
         };
-        let pipe_bh = create_compute_pipeline(&device, pipe_bh_label, pipe_bh_wgsl);
+        let has_shader = scene.black_hole.is_some() || scene.shader_config.is_some();
+        let mrt_spec = if has_shader {
+            inspect_wgsl_mrt(&active_shader_wgsl).unwrap_or_else(|e| {
+                eprintln!("[kine-rs] Warning: failed to inspect shader for MRT: {e}");
+                MrtSpec::default()
+            })
+        } else {
+            MrtSpec::default()
+        };
+        let pipe_bh = create_compute_pipeline(&device, pipe_bh_label, &active_shader_wgsl);
         let pipe_extract = create_compute_pipeline(&device, "bloom_extract", BLOOM_EXTRACT_WGSL);
         let pipe_bloom_down = create_compute_pipeline(&device, "bloom_down", BLOOM_DOWN_WGSL);
         let pipe_bloom_up = create_compute_pipeline(&device, "bloom_tent_up", BLOOM_TENT_UP_WGSL);
@@ -439,8 +721,11 @@ impl GargantuaEngine {
             },
         );
         let optics_on = scene.comp.tonemap == 3
-            || scene.comp.shader_scene == ShaderScene::Monolith
-            || scene.comp.shader_scene == ShaderScene::Ocean;
+            || scene
+                .shader_config
+                .as_ref()
+                .map(|s| s.enable_optics)
+                .unwrap_or(false);
         let eff_exposure = scene.comp.exposure * 2.0f32.powf(scene.comp.exposure_ev);
         let u_tonemap = make_uniform_buf(
             &device,
@@ -782,7 +1067,10 @@ impl GargantuaEngine {
             scene,
             width,
             height,
+            mrt_spec,
             render_scale,
+            active_shader_wgsl,
+            mrt_runner: None,
             bloom_w,
             bloom_h,
             bloom_mip_dims,
@@ -909,30 +1197,35 @@ impl GargantuaEngine {
     }
 
     fn write_primary_uniforms(&self, t: f32) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32) {
-        self.write_primary_uniforms_for_scene(t, self.scene.comp.shader_scene, true)
+        self.write_primary_uniforms_generic(t, true)
     }
 
-    fn write_primary_uniforms_for_scene(
+    fn write_primary_uniforms_generic(
         &self,
         t: f32,
-        shader_scene: ShaderScene,
         clear_hdr_a_if_empty: bool,
     ) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32) {
-        let cam = compute_camera_basis_for_scene(
+        let cam_preset = self
+            .scene
+            .shader_config
+            .as_ref()
+            .map(|s| s.camera_preset)
+            .unwrap_or(ShaderCameraPreset::Default);
+        let cam = compute_camera_basis_for_preset(
             self.scene.black_hole.as_ref(),
             self.scene.camera.as_ref(),
-            shader_scene,
+            cam_preset,
             t,
         );
         if self.scene.black_hole.is_some()
-            || matches!(shader_scene, ShaderScene::Monolith | ShaderScene::Ocean)
+            || self.scene.shader_config.is_some()
             || !self.scene.composite_layers.is_empty()
         {
             let mut bh_val = self.scene.black_hole.clone().unwrap_or_default();
-            if matches!(shader_scene, ShaderScene::Monolith | ShaderScene::Ocean)
-                && self.scene.black_hole.is_none()
-            {
-                bh_val.exposure = 1.35;
+            if self.scene.black_hole.is_none() {
+                if let Some(ref scfg) = self.scene.shader_config {
+                    bh_val.exposure = scfg.exposure;
+                }
             }
             let mass = bh_val.mass.eval(t);
             let tilt_rad = (90.0 - bh_val.disk_tilt.eval(t)).to_radians();
@@ -1094,9 +1387,7 @@ impl GargantuaEngine {
         let gx_full = self.width.div_ceil(8);
         let gy_full = self.height.div_ceil(8);
 
-        if self.scene.black_hole.is_some()
-            || matches!(self.scene.comp.shader_scene, ShaderScene::Monolith | ShaderScene::Ocean)
-        {
+        if self.scene.black_hole.is_some() || self.scene.shader_config.is_some() {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("kine_bh_pass"),
                 timestamp_writes: None,
@@ -1134,6 +1425,141 @@ impl GargantuaEngine {
 
     pub fn pack_out_buffer(&self) -> &wgpu::Buffer {
         &self.pack_out
+    }
+
+    pub fn render_mrt_frame(
+        &mut self,
+        t: f32,
+        bit_depth_10: bool,
+        bg_out: &mut Vec<u8>,
+        subj_out: &mut Vec<u8>,
+        emit_out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if !self.mrt_spec.supported {
+            return Err("Active shader does not export 3-target @fragment fn fs_mrt".to_string());
+        }
+        if self.mrt_runner.is_none() {
+            let runner = MrtRunner::new(
+                &self.device,
+                &self.active_shader_wgsl,
+                &self.u_bh,
+                self.width,
+                self.height,
+                &self.scene,
+            );
+            self.mrt_runner = Some(runner);
+        }
+
+        let _ = self.write_primary_uniforms(t);
+        let runner = self.mrt_runner.as_ref().unwrap();
+        let gx_full = self.width.div_ceil(8);
+        let gy_full = self.height.div_ceil(8);
+        let read_bytes = (self.width as u64) * (self.height as u64) * if bit_depth_10 { 8 } else { 4 };
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mrt_frame_enc"),
+        });
+
+        {
+            fn mk_att<'a>(view: &'a wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'a>> {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            }
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kine_mrt_render_pass"),
+                color_attachments: &[
+                    mk_att(&runner.view_bg),
+                    mk_att(&runner.view_subj),
+                    mk_att(&runner.view_emit),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&runner.render_pipe);
+            rp.set_bind_group(0, &runner.bh_bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+
+        {
+            let (pipe, b_bg, b_subj, b_emit) = if bit_depth_10 {
+                (
+                    &runner.pack_pipe_u10,
+                    &runner.bg_pack_bg_u10,
+                    &runner.bg_pack_subj_u10,
+                    &runner.bg_pack_emit_u10,
+                )
+            } else {
+                (
+                    &runner.pack_pipe_u8,
+                    &runner.bg_pack_bg_u8,
+                    &runner.bg_pack_subj_u8,
+                    &runner.bg_pack_emit_u8,
+                )
+            };
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kine_mrt_pack_pass"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(pipe);
+            cp.set_bind_group(0, b_bg, &[]);
+            cp.dispatch_workgroups(gx_full, gy_full, 1);
+            cp.set_bind_group(0, b_subj, &[]);
+            cp.dispatch_workgroups(gx_full, gy_full, 1);
+            cp.set_bind_group(0, b_emit, &[]);
+            cp.dispatch_workgroups(gx_full, gy_full, 1);
+        }
+
+        enc.copy_buffer_to_buffer(&runner.pack_out_bg, 0, &runner.staging_bg, 0, read_bytes);
+        enc.copy_buffer_to_buffer(&runner.pack_out_subj, 0, &runner.staging_subj, 0, read_bytes);
+        enc.copy_buffer_to_buffer(&runner.pack_out_emit, 0, &runner.staging_emit, 0, read_bytes);
+        self.queue.submit(Some(enc.finish()));
+
+        let f_bg = Arc::new(AtomicU8::new(0));
+        let f_subj = Arc::new(AtomicU8::new(0));
+        let f_emit = Arc::new(AtomicU8::new(0));
+        for (stg, flag) in [
+            (&runner.staging_bg, f_bg.clone()),
+            (&runner.staging_subj, f_subj.clone()),
+            (&runner.staging_emit, f_emit.clone()),
+        ] {
+            stg.slice(0..read_bytes).map_async(wgpu::MapMode::Read, move |res| {
+                flag.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
+            });
+        }
+
+        loop {
+            let s0 = f_bg.load(Ordering::Acquire);
+            let s1 = f_subj.load(Ordering::Acquire);
+            let s2 = f_emit.load(Ordering::Acquire);
+            if s0 == 2 || s1 == 2 || s2 == 2 {
+                return Err("GPU staging buffer map_async failed during MRT readback".to_string());
+            }
+            if s0 == 1 && s1 == 1 && s2 == 1 {
+                break;
+            }
+            self.device.poll(wgpu::Maintain::Wait);
+        }
+
+        for (stg, dst) in [
+            (&runner.staging_bg, bg_out),
+            (&runner.staging_subj, subj_out),
+            (&runner.staging_emit, emit_out),
+        ] {
+            {
+                let view = stg.slice(0..read_bytes).get_mapped_range();
+                dst.resize(view.len(), 0);
+                dst.copy_from_slice(&view);
+            }
+            stg.unmap();
+        }
+        Ok(())
     }
 
     pub fn submit_frame(&mut self, slot: usize, t: f32) {
@@ -1258,8 +1684,8 @@ impl GargantuaEngine {
                     has_display_layers = true;
                 }
                 let prep = match &cl.layer {
-                    Layer::Shader { scene: sh_sc } => {
-                        let _ = self.write_primary_uniforms_for_scene(t, *sh_sc, false);
+                    Layer::Shader { .. } => {
+                        let _ = self.write_primary_uniforms_generic(t, false);
                         None
                     }
                     Layer::Rect { .. }
@@ -1273,7 +1699,8 @@ impl GargantuaEngine {
                             &base_dir,
                             &cl,
                             t,
-                            self.render_scale,
+                            self.scene.comp.design_w,
+                            self.scene.comp.design_h,
                             self.width,
                             self.height,
                             audio_track,
@@ -1319,9 +1746,10 @@ impl GargantuaEngine {
                                 &self.hdr_a,
                                 self.width,
                                 self.height,
+                                self.scene.comp.design_w,
+                                self.scene.comp.design_h,
                                 cl,
                                 t,
-                                self.render_scale,
                                 *slot_idx,
                                 audio_track,
                                 audio_offset,
@@ -1627,13 +2055,13 @@ pub fn compute_camera_basis(
     cam: Option<&CameraConfig>,
     t: f32,
 ) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32, f32) {
-    compute_camera_basis_for_scene(bh, cam, ShaderScene::BlackHole, t)
+    compute_camera_basis_for_preset(bh, cam, ShaderCameraPreset::Default, t)
 }
 
-pub fn compute_camera_basis_for_scene(
+pub fn compute_camera_basis_for_preset(
     bh: Option<&BlackHoleConfig>,
     cam: Option<&CameraConfig>,
-    shader_scene: ShaderScene,
+    cam_preset: ShaderCameraPreset,
     t: f32,
 ) -> (f32, [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32, f32) {
     let horizon_r = if let Some(b) = bh {
@@ -1642,7 +2070,7 @@ pub fn compute_camera_basis_for_scene(
         2.08
     };
 
-    if shader_scene == ShaderScene::Ocean && cam.is_none() {
+    if cam_preset == ShaderCameraPreset::Ocean && cam.is_none() {
         let cam_pos = [
             3.2 * (t * 0.35).sin(),
             5.2 + 0.55 * (t * 0.75).sin(),
@@ -1676,7 +2104,7 @@ pub fn compute_camera_basis_for_scene(
         return (horizon_r, cam_pos, fwd, right, up, 0.65, cam_dist);
     }
 
-    if shader_scene == ShaderScene::Monolith && cam.is_none() {
+    if cam_preset == ShaderCameraPreset::Monolith && cam.is_none() {
         let cam_pos = [
             1.45 * (t * 0.42).sin(),
             3.1 + 0.35 * (t * 0.5).cos(),

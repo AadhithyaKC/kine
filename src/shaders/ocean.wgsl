@@ -1,3 +1,4 @@
+// kine-mrt: bg=sky_atmosphere, subject=ocean_surface, emission=sun_glare_godrays
 struct BHUniforms {
     width: u32,
     height: u32,
@@ -130,7 +131,24 @@ fn cloud_density_at(dir: vec3<f32>) -> f32 {
     return smoothstep(0.36, 0.80, c_dens) * smoothstep(0.008, 0.14, dir.y);
 }
 
-fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>, include_discs: bool) -> vec3<f32> {
+struct MrtOut {
+    @location(0) bg: vec4<f32>,
+    @location(1) subject: vec4<f32>,
+    @location(2) emission: vec4<f32>,
+};
+
+struct SkyParts {
+    base: vec3<f32>,
+    emission: vec3<f32>,
+};
+
+fn sanitize_ocean(c: vec3<f32>) -> vec3<f32> {
+    let is_bad = any(!(c == c)) || any(abs(c) > vec3<f32>(1e4));
+    let safe_col = select(c, vec3<f32>(0.0), is_bad);
+    return clamp(safe_col, vec3<f32>(0.0), vec3<f32>(12.0));
+}
+
+fn sky_atmosphere_parts(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>, include_discs: bool) -> SkyParts {
     let y = clamp(rd.y, 0.0, 1.0);
     let hor = max(exp(-abs(rd.y) * 6.5), 1e-5);
     let cos1 = dot(rd, sun1_dir);
@@ -147,13 +165,15 @@ fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>, inclu
     let mie1 = vec3<f32>(1.0, 0.42, 0.10) * (hg_phase(cos1, 0.80) * 1.40) * mie1_scale;
     sky = sky + ray_term * 0.35 + mie1;
 
+    var emit = vec3<f32>(0.0);
     if (include_discs) {
         let mie2 = vec3<f32>(0.12, 0.34, 0.90) * (hg_phase(cos2, 0.93) * 0.045);
         let sun1_disc = vec3<f32>(10.5, 5.4, 1.5) * pow(max(cos1, 1e-5), 480.0);
         let sun2_core = smoothstep(0.99975, 0.99994, cos2) * vec3<f32>(3.2, 5.8, 10.5);
         let sun2_corona = vec3<f32>(0.90, 1.85, 3.8) * (pow(max(cos2, 1e-5), 1800.0) * 0.65)
                         + vec3<f32>(0.35, 0.85, 2.2) * (pow(max(cos2, 1e-5), 180.0) * 0.14);
-        sky = sky + mie2 + sun1_disc + sun2_core + sun2_corona;
+        sky = sky + mie2;
+        emit = emit + sun1_disc + sun2_core + sun2_corona;
     } else {
         let broad_cool = vec3<f32>(0.06, 0.14, 0.32) * pow(max(cos2 * 0.5 + 0.5, 0.0), 2.5) * 0.20;
         sky = sky + broad_cool;
@@ -187,10 +207,18 @@ fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>, inclu
             shaft_acc = shaft_acc + (1.0 - occ) * (1.0 - frac * 0.55);
         }
         let shaft = (shaft_acc / 8.0) * pow(max(cos1, 0.0), 3.2) * smoothstep(0.45, -0.02, rd.y);
-        sky = sky + vec3<f32>(1.0, 0.52, 0.16) * (shaft * 0.20);
+        emit = emit + vec3<f32>(1.0, 0.52, 0.16) * (shaft * 0.20);
     }
 
-    return sky;
+    var parts: SkyParts;
+    parts.base = sky;
+    parts.emission = emit;
+    return parts;
+}
+
+fn sky_atmosphere(rd: vec3<f32>, sun1_dir: vec3<f32>, sun2_dir: vec3<f32>, include_discs: bool) -> vec3<f32> {
+    let parts = sky_atmosphere_parts(rd, sun1_dir, sun2_dir, include_discs);
+    return parts.base + parts.emission;
 }
 
 // 5-step soft wave heightfield self-shadowing toward light_dir
@@ -372,7 +400,129 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     col = col * (u.exposure * 0.85);
-    let is_bad = any(!(col == col)) || any(abs(col) > vec3<f32>(1e4));
-    let safe_col = select(col, vec3<f32>(0.0), is_bad);
-    dst_buf[gid.y * u.width + gid.x] = vec4<f32>(clamp(safe_col, vec3<f32>(0.0), vec3<f32>(12.0)), 1.0);
+    dst_buf[gid.y * u.width + gid.x] = vec4<f32>(sanitize_ocean(col), 1.0);
+}
+
+@fragment
+fn fs_mrt(@builtin(position) frag_pos: vec4<f32>) -> MrtOut {
+    let gx = min(u32(max(frag_pos.x, 0.0)), max(u.width, 1u) - 1u);
+    let gy = min(u32(max(frag_pos.y, 0.0)), max(u.height, 1u) - 1u);
+
+    let aspect = f32(u.width) / max(1.0, f32(u.height));
+    let uvx = ((f32(gx) / max(1.0, f32(u.width - 1u))) * 2.0 - 1.0) * aspect;
+    let uvy = -((f32(gy) / max(1.0, f32(u.height - 1u))) * 2.0 - 1.0);
+
+    let ro = u.cam_pos.xyz;
+    let fov_tan = u.cam_pos.w;
+    let rd = safe_normalize(u.cam_fwd.xyz + u.cam_right.xyz * (uvx * fov_tan) + u.cam_up.xyz * (uvy * fov_tan));
+
+    let sun1_dir = safe_normalize(vec3<f32>(0.30, 0.142, 0.943));
+    let sun1_col = vec3<f32>(10.5, 5.0, 1.4);
+    let sun2_dir = safe_normalize(vec3<f32>(-0.52, 0.235, 0.821));
+    let sun2_col = vec3<f32>(0.85, 1.35, 2.8);
+
+    // Continuous sky backdrop extending cleanly behind the horizon
+    let bg_rd = select(safe_normalize(vec3<f32>(rd.x, 0.002, rd.z)), rd, rd.y > 0.002);
+    let bg_parts = sky_atmosphere_parts(bg_rd, sun1_dir, sun2_dir, true);
+    let bg_rgb = bg_parts.base;
+
+    var subj_rgb = vec3<f32>(0.0);
+    var subj_alpha: f32 = 0.0;
+    var emit_rgb = select(vec3<f32>(0.0), bg_parts.emission, rd.y > -0.001);
+
+    var hit = false;
+    var hit_t: f32 = 420.0;
+    if (rd.y < -0.001 || ro.y < H_MAX) {
+        var t_cur: f32 = 0.05;
+        if (ro.y > H_MAX && rd.y < -0.001) {
+            t_cur = max((H_MAX - ro.y) / rd.y, 0.05);
+        }
+        var t_prev = t_cur;
+        let max_ocean_dist: f32 = 420.0;
+        for (var i: i32 = 0; i < 96; i = i + 1) {
+            let p = ro + rd * t_cur;
+            let amp = smoothstep(380.0, 140.0, t_cur);
+            let h = wave_height_base(p.xz) * amp;
+            if (p.y <= h) {
+                hit = true;
+                break;
+            }
+            t_prev = t_cur;
+            let clear_h = max(p.y - h, 0.14);
+            let min_step = mix(0.18, 4.5, clamp(t_cur / 220.0, 0.0, 1.0));
+            let step_cap = mix(2.4, 22.0, clamp(t_cur / 140.0, 0.0, 1.0));
+            t_cur = t_cur + clamp(clear_h * 0.65, min_step, step_cap);
+            if (t_cur > max_ocean_dist || (p.y > H_MAX + 0.5 && rd.y > 0.0)) {
+                break;
+            }
+        }
+
+        if (hit) {
+            var lo = t_prev;
+            var hi = t_cur;
+            for (var b: i32 = 0; b < 8; b = b + 1) {
+                let mid = 0.5 * (lo + hi);
+                let pm = ro + rd * mid;
+                let amp_m = smoothstep(380.0, 140.0, mid);
+                if (pm.y <= wave_height_base(pm.xz) * amp_m) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            hit_t = 0.5 * (lo + hi);
+            let hit_pos = ro + rd * hit_t;
+            let nor = calc_ocean_normal(hit_pos.xz, hit_t);
+            let view_dir = -rd;
+
+            let n_dot_v = clamp(dot(nor, view_dir), 0.0, 1.0);
+            let fresnel = 0.02 + 0.98 * pow(max(1.0 - n_dot_v, 1e-5), 4.2);
+            let sun1_shadow = ocean_shadow(hit_pos, sun1_dir, hit_t);
+
+            var refl_dir = reflect(-view_dir, nor);
+            refl_dir.y = max(refl_dir.y, 0.015);
+            let refl_sky = sky_atmosphere(safe_normalize(refl_dir), sun1_dir, sun2_dir, false);
+
+            let dist_t = clamp(hit_t / 120.0, 0.0, 1.0);
+            let spec1_core = eval_ocean_ggx(nor, view_dir, sun1_dir, mix(0.025, 0.14, dist_t), sun1_col * 3.5);
+            let spec1_trail = eval_ocean_ggx(nor, view_dir, sun1_dir, mix(0.11, 0.34, dist_t), sun1_col * 1.4);
+            let spec1 = (spec1_core + spec1_trail) * sun1_shadow;
+            let spec2 = eval_ocean_ggx(nor, view_dir, sun2_dir, mix(0.014, 0.09, dist_t), sun2_col);
+
+            let h_norm = clamp((hit_pos.y + 0.2) / 2.6, 0.0, 1.0);
+            let slope = clamp(1.0 - nor.y, 0.0, 1.0);
+            let deep_water = vec3<f32>(0.0007, 0.0028, 0.0075);
+            let back_sun = pow(max(clamp(dot(view_dir, -(sun1_dir + nor * 0.35)), 0.0, 1.0), 1e-5), 3.0);
+            let sss_crest = vec3<f32>(0.02, 0.44, 0.48)
+                * (back_sun * sun1_shadow * 2.8 + 0.14)
+                * pow(max(h_norm, 1e-4), 2.65)
+                * (0.35 + 0.65 * slope);
+            let scatter_rim = vec3<f32>(0.004, 0.032, 0.058) * (0.25 + 0.75 * max(dot(nor, sun2_dir), 0.0));
+            let refracted = deep_water + sss_crest + scatter_rim;
+
+            var water_surf = mix(refracted, refl_sky * 0.64, fresnel);
+            let foam_fade = smoothstep(135.0, 22.0, hit_t);
+            if (foam_fade > 0.01) {
+                let foam_noise = fbm2(hit_pos.xz * 0.72 + vec2<f32>(u.time * 0.45, u.time * 0.22));
+                let crest_mask = smoothstep(0.50, 0.92, h_norm * 0.62 + slope * 1.25);
+                let foam = crest_mask * smoothstep(0.38, 0.74, foam_noise) * foam_fade * 0.55;
+                let foam_lit = vec3<f32>(0.44, 0.40, 0.38) * (0.30 + 0.70 * max(dot(nor, sun1_dir), 0.0));
+                water_surf = mix(water_surf, foam_lit, foam);
+            }
+
+            let mist_ext = vec3<f32>(0.0072, 0.0082, 0.0095);
+            let mist_trans = exp(-mist_ext * (hit_t * exp(-max(hit_pos.y, 0.0) * 0.055)));
+            let horizon_sky = sky_atmosphere(safe_normalize(vec3<f32>(rd.x, 0.002, rd.z)), sun1_dir, sun2_dir, false);
+            subj_rgb = water_surf * mist_trans + horizon_sky * (vec3<f32>(1.0) - mist_trans);
+            subj_alpha = smoothstep(380.0, 120.0, hit_t);
+            emit_rgb = (spec1 + spec2) * mist_trans;
+        }
+    }
+
+    let exp_mul = u.exposure * 0.85;
+    var out: MrtOut;
+    out.bg = vec4<f32>(sanitize_ocean(bg_rgb * exp_mul), 1.0);
+    out.subject = vec4<f32>(sanitize_ocean(subj_rgb * exp_mul), clamp(subj_alpha, 0.0, 1.0));
+    out.emission = vec4<f32>(sanitize_ocean(emit_rgb * exp_mul), 1.0);
+    return out;
 }

@@ -463,9 +463,10 @@ impl GpuCompositor {
         hdr_dst_buf: &wgpu::Buffer,
         dst_w: u32,
         dst_h: u32,
+        design_w: u32,
+        design_h: u32,
         layer: &CompositeLayer,
         t: f32,
-        render_scale: f32,
         slot_idx: usize,
         audio: Option<&AudioTrack>,
         audio_offset: f64,
@@ -475,6 +476,7 @@ impl GpuCompositor {
             return;
         }
         let (sin_r, cos_r) = rot_deg.to_radians().sin_cos();
+        let (mapped_pos, _) = map_design_pos(&layer.layer, pos, design_w, design_h, dst_w, dst_h);
 
         let tex_w = self.shader_tex.width();
         let tex_h = self.shader_tex.height();
@@ -483,8 +485,8 @@ impl GpuCompositor {
             dst_h,
             src_w: tex_w,
             src_h: tex_h,
-            pos_x: pos[0] * render_scale,
-            pos_y: pos[1] * render_scale,
+            pos_x: mapped_pos[0],
+            pos_y: mapped_pos[1],
             scale_x: sc[0],
             scale_y: sc[1],
             rot_cos: cos_r,
@@ -533,7 +535,8 @@ impl GpuCompositor {
         base_dir: &Path,
         layer: &CompositeLayer,
         t: f32,
-        render_scale: f32,
+        design_w: u32,
+        design_h: u32,
         dst_w: u32,
         dst_h: u32,
         audio: Option<&AudioTrack>,
@@ -553,6 +556,8 @@ impl GpuCompositor {
         }
 
         let (sin_r, cos_r) = rot_deg.to_radians().sin_cos();
+        let (mapped_pos, render_scale) =
+            map_design_pos(&layer.layer, pos, design_w, design_h, dst_w, dst_h);
 
         let (cache_key, override_rgba, fit_sx, fit_sy, clip_tex_w, clip_tex_h) = match &layer.layer {
             Layer::Rect {
@@ -800,8 +805,8 @@ impl GpuCompositor {
             dst_h,
             src_w: cached.width,
             src_h: cached.height,
-            pos_x: pos[0] * render_scale,
-            pos_y: pos[1] * render_scale,
+            pos_x: mapped_pos[0],
+            pos_y: mapped_pos[1],
             scale_x: sc[0] * fit_sx,
             scale_y: sc[1] * fit_sy,
             rot_cos: cos_r,
@@ -1419,7 +1424,43 @@ impl GpuCompositor {
     }
 }
 
-fn compute_fit_scale_and_crop(
+pub fn map_design_pos(
+    layer: &Layer,
+    pos: [f32; 2],
+    design_w: u32,
+    design_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> ([f32; 2], f32) {
+    let sx = (dst_w.max(1) as f32) / (design_w.max(1) as f32);
+    let sy = (dst_h.max(1) as f32) / (design_h.max(1) as f32);
+    let render_scale = sx.min(sy);
+    let is_full_plate = matches!(layer, Layer::Shader { .. })
+        || matches!(
+            layer,
+            Layer::Image {
+                width: None,
+                height: None,
+                ..
+            } | Layer::Video {
+                width: None,
+                height: None,
+                ..
+            }
+        );
+    if is_full_plate {
+        ([pos[0] * sx, pos[1] * sy], render_scale)
+    } else {
+        let off_x = 0.5 * ((dst_w as f32) - (design_w as f32) * render_scale);
+        let off_y = 0.5 * ((dst_h as f32) - (design_h as f32) * render_scale);
+        (
+            [pos[0] * render_scale + off_x, pos[1] * render_scale + off_y],
+            render_scale,
+        )
+    }
+}
+
+pub fn compute_fit_scale_and_crop(
     src_w: u32,
     src_h: u32,
     req_w: Option<f32>,

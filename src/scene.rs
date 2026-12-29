@@ -150,6 +150,51 @@ pub enum ShaderScene {
     BlackHole,
     Monolith,
     Ocean,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderCameraPreset {
+    Default,
+    Ocean,
+    Monolith,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderLayerConfig {
+    pub wgsl_path: Option<String>,
+    pub wgsl_source: Option<String>,
+    pub exposure: f32,
+    pub camera_preset: ShaderCameraPreset,
+    pub enable_optics: bool,
+}
+
+impl ShaderLayerConfig {
+    pub fn for_builtin(scene: ShaderScene) -> Self {
+        match scene {
+            ShaderScene::Ocean => Self {
+                wgsl_path: None,
+                wgsl_source: None,
+                exposure: 1.35,
+                camera_preset: ShaderCameraPreset::Ocean,
+                enable_optics: true,
+            },
+            ShaderScene::Monolith => Self {
+                wgsl_path: None,
+                wgsl_source: None,
+                exposure: 1.35,
+                camera_preset: ShaderCameraPreset::Monolith,
+                enable_optics: true,
+            },
+            ShaderScene::BlackHole | ShaderScene::Custom => Self {
+                wgsl_path: None,
+                wgsl_source: None,
+                exposure: 1.5,
+                camera_preset: ShaderCameraPreset::Default,
+                enable_optics: false,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +202,7 @@ pub struct CompConfig {
     pub w: u32,
     pub h: u32,
     pub design_w: u32,
+    pub design_h: u32,
     pub fps: f32,
     pub dur: f32,
     pub bg: String,
@@ -177,6 +223,7 @@ impl Default for CompConfig {
             w: 1920,
             h: 1080,
             design_w: 1920,
+            design_h: 1080,
             fps: 60.0,
             dur: 4.0,
             bg: "#020308".to_string(),
@@ -388,11 +435,21 @@ pub struct AudioConfig {
     pub volume: f32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputDefaults {
+    pub aspect: Option<String>,
+    pub res: Option<String>,
+    pub fps: Option<f32>,
+    pub dur: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Scene {
     pub base_dir: String,
     pub comp: CompConfig,
+    pub output_defaults: OutputDefaults,
     pub black_hole: Option<BlackHoleConfig>,
+    pub shader_config: Option<ShaderLayerConfig>,
     pub camera: Option<CameraConfig>,
     pub post_fx: PostFxConfig,
     pub audio: Option<AudioConfig>,
@@ -419,6 +476,14 @@ impl Scene {
     pub fn validate_and_load_media(&mut self) -> Result<(), String> {
         self.resolve_and_load_audio()?;
         let base = Path::new(&self.base_dir);
+        if let Some(ref mut scfg) = self.shader_config {
+            if let Some(ref p) = scfg.wgsl_path {
+                let resolved = resolve_media_path(base, p)?;
+                let src = std::fs::read_to_string(&resolved)
+                    .map_err(|e| format!("Failed to read WGSL '{}': {e}", resolved.display()))?;
+                scfg.wgsl_source = Some(src);
+            }
+        }
         for cl in &self.composite_layers {
             match &cl.layer {
                 crate::compositor::Layer::Image { path, .. }
@@ -438,6 +503,7 @@ impl Scene {
                 w,
                 h,
                 design_w: w,
+                design_h: h,
                 fps,
                 dur,
                 bg: "#020308".to_string(),
@@ -451,11 +517,13 @@ impl Scene {
                 shutter_angle: 180.0,
                 shader_scene: ShaderScene::BlackHole,
             },
+            output_defaults: OutputDefaults::default(),
             black_hole: Some(BlackHoleConfig {
                 w,
                 h,
                 ..BlackHoleConfig::default()
             }),
+            shader_config: Some(ShaderLayerConfig::for_builtin(ShaderScene::BlackHole)),
             camera: None,
             post_fx: PostFxConfig {
                 hdr_bloom: Some(HdrBloomConfig {
@@ -500,6 +568,7 @@ impl Scene {
                 w,
                 h,
                 design_w: w,
+                design_h: h,
                 fps,
                 dur,
                 bg: "#05070d".to_string(),
@@ -513,7 +582,9 @@ impl Scene {
                 shutter_angle: 180.0,
                 shader_scene: ShaderScene::Monolith,
             },
+            output_defaults: OutputDefaults::default(),
             black_hole: None,
+            shader_config: Some(ShaderLayerConfig::for_builtin(ShaderScene::Monolith)),
             camera: None,
             post_fx: PostFxConfig {
                 hdr_bloom: Some(HdrBloomConfig {
@@ -553,6 +624,7 @@ impl Scene {
                 w,
                 h,
                 design_w: w,
+                design_h: h,
                 fps,
                 dur,
                 bg: "#040810".to_string(),
@@ -566,7 +638,9 @@ impl Scene {
                 shutter_angle: 180.0,
                 shader_scene: ShaderScene::Ocean,
             },
+            output_defaults: OutputDefaults::default(),
             black_hole: None,
+            shader_config: Some(ShaderLayerConfig::for_builtin(ShaderScene::Ocean)),
             camera: None,
             post_fx: PostFxConfig {
                 hdr_bloom: Some(HdrBloomConfig {

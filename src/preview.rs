@@ -17,24 +17,28 @@ use crate::engine::GargantuaEngine;
 use crate::parser::parse_kinet_file;
 use crate::scene::Scene;
 use crate::uniforms::BlitUniforms;
-use crate::{apply_cli_overrides, apply_render_flags, parse_res};
+use crate::{apply_cli_overrides, apply_render_flags, parse_res, resolve_res_or_preset};
 
 const BLIT_SURFACE_WGSL: &str = include_str!("shaders/blit_surface.wgsl");
 
 pub struct PreviewConfig {
     pub script: PathBuf,
-    pub res: String,
+    pub res: Option<String>,
+    pub preset: Option<String>,
     pub dur: Option<f32>,
     pub fps: Option<f32>,
     pub tonemap: Option<String>,
     pub exposure: Option<f32>,
     pub bloom_streak: Option<f32>,
+    pub safe_zones: bool,
     pub smoke_frames: Option<u32>,
 }
 
 fn load_preview_scene(cfg: &PreviewConfig) -> Result<Scene, String> {
     let parsed = parse_kinet_file(&cfg.script, &HashMap::new())?;
-    let mut sc = apply_cli_overrides(parsed, Some(&cfg.res), cfg.fps, cfg.dur, false)?;
+    let eff_res = resolve_res_or_preset(cfg.res.as_deref(), cfg.preset.as_deref())?
+        .unwrap_or_else(|| "1280x720".to_string());
+    let mut sc = apply_cli_overrides(parsed, Some(&eff_res), cfg.fps, cfg.dur, false)?;
     // Force 8-bit packed output for swapchain blitting
     sc = apply_render_flags(
         sc,
@@ -103,6 +107,7 @@ struct PreviewApp {
     playhead: f32,
     playing: bool,
     looping: bool,
+    safe_zones: bool,
     modifiers: Modifiers,
     last_tick: Instant,
     last_title_update: Instant,
@@ -123,6 +128,7 @@ impl PreviewApp {
             .to_string();
         let watch_target = std::fs::canonicalize(&cfg.script).unwrap_or_else(|_| cfg.script.clone());
 
+        let safe_zones = cfg.safe_zones;
         Self {
             cfg,
             script_name,
@@ -135,6 +141,7 @@ impl PreviewApp {
             playhead: 0.0,
             playing: true,
             looping: true,
+            safe_zones,
             modifiers: Modifiers::default(),
             last_tick: Instant::now(),
             last_title_update: Instant::now() - Duration::from_secs(1),
@@ -176,14 +183,16 @@ impl PreviewApp {
         let fps = gpu.engine.scene.comp.fps.max(1.0);
         let status = if self.playing { "PLAYING" } else { "PAUSED" };
         let loop_tag = if self.looping { "" } else { " | ONCE" };
+        let safe_tag = if self.safe_zones { " | SAFE" } else { "" };
         let title = format!(
-            "kine-rs | {} | t={:.2}/{:.2}s | {:.0} fps | [{}]{}",
+            "kine-rs | {} | t={:.2}/{:.2}s | {:.0} fps | [{}]{}{}",
             self.script_name,
             self.playhead.clamp(0.0, dur),
             dur,
             fps,
             status,
-            loop_tag
+            loop_tag,
+            safe_tag
         );
         win.set_title(&title);
         self.last_title_update = Instant::now();
@@ -259,7 +268,7 @@ impl PreviewApp {
             dst_w,
             dst_h,
             is_srgb_surface,
-            pad0: 0,
+            pad0: if self.safe_zones { 1 } else { 0 },
             pad1: 0,
             pad2: 0,
         };
@@ -326,7 +335,11 @@ impl ApplicationHandler for PreviewApp {
             }
         };
 
-        let (win_w, win_h) = parse_res(&self.cfg.res).unwrap_or((1280, 720));
+        let res_str = resolve_res_or_preset(self.cfg.res.as_deref(), self.cfg.preset.as_deref())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "1280x720".to_string());
+        let (win_w, win_h) = parse_res(&res_str).unwrap_or((1280, 720));
         let attrs = WindowAttributes::default()
             .with_title(format!("kine-rs | {} | loading...", self.script_name))
             .with_inner_size(LogicalSize::new(win_w as f64, win_h as f64));
@@ -526,6 +539,10 @@ impl ApplicationHandler for PreviewApp {
                     }
                     Key::Character(c) if c.eq_ignore_ascii_case("l") => {
                         self.looping = !self.looping;
+                        self.update_title(true);
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("g") => {
+                        self.safe_zones = !self.safe_zones;
                         self.update_title(true);
                     }
                     _ => {}
