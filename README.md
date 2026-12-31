@@ -51,6 +51,38 @@ Write declarative `.kinet` scripts—combining procedural raymarched shaders, ve
 
 ---
 
+## Aspect Ratios & IMAX Resolutions
+
+Every built-in aspect ratio scales cleanly to even pixel dimensions for `yuv420p` / `hevc_nvenc` / `libx265` compatibility—either via `output(aspect=..., res=...)` in `.kinet`, `--res WxH` / `--preset`, or the `-i` interactive wizard (which also accepts arbitrary `W:H` ratios and `WxH` dimensions):
+
+| Aspect Ratio | Use Case | 1080p | 1440p | 4K |
+| :--- | :--- | :---: | :---: | :---: |
+| `16:9` Horizontal | Standard / YouTube | `1920x1080` | `2560x1440` | `3840x2160` |
+| `9:16` Vertical | Reels / Shorts / TikTok (`--preset reel`) | `1080x1920` | `1440x2560` | `2160x3840` |
+| `4:5` Portrait | Instagram / LinkedIn feed | `1080x1350` | `1440x1800` | `2160x2700` |
+| `1:1` Square | Square social (`--preset square`) | `1080x1080` | `1440x1440` | `2160x2160` |
+| `4:3` Classic | Classic academy / retro | `1440x1080` | `1920x1440` | `2880x2160` |
+| `21:9` Ultrawide | Anamorphic / widescreen cinema | `2560x1080` | `3440x1440` | `5120x2160` |
+| `1.90:1` Digital IMAX | Digital IMAX widescreen | `2052x1080` | `2736x1440` | `4104x2160` |
+| `1.43:1` 70mm IMAX | Tall 70mm IMAX frame | `1544x1080` | `2060x1440` | `3088x2160` |
+
+---
+
+## Performance & Footprint
+
+`kine-rs` compiles to a **single `14.7 MB` binary** (`kine-rs.exe`)—zero Python runtime, zero multi-GB GUI/daemon bloat, zero paid plugins.
+
+| Metric | `kine-rs` (RTX 5050 Laptop GPU, Vulkan) |
+| :--- | :--- |
+| **Binary Size** | **`14.7 MB`** standalone executable |
+| **1080p Warm Raymarch + Post-FX** | **`14.85 ms/frame` (`67.3 fps`)** (down from `3723 ms` in early CPU/Python → `17.61 ms` Python GPU-resident) |
+| **Cold-Start to 4K PNG (`3840x2160`)** | **`109.8 ms`** (`ocean`) · **`150.7 ms`** (`monolith`) · **`246.9 ms`** (`black-hole` + 750k particles) |
+| **Video Export** | GPU-resident `Rgba16Float` → 3-slot async `wgpu` staging → FFmpeg `stdin` (zero disk intermediates) |
+
+Need manual timeline polish? `export-ae` exports pre-rendered split passes (`bg`, straight-alpha ProRes 4444 `subject`, `Add` `emission`) + editable text/track mattes straight to After Effects.
+
+---
+
 ## Prerequisites
 
 - **Rust** (stable toolchain, 1.80+)
