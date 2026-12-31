@@ -2080,19 +2080,21 @@ fn expr_to_string(e: &Expr) -> String {
 
 #[allow(dead_code)]
 pub fn parse_kinet(source: &str, overrides: &HashMap<String, String>) -> Result<Scene, String> {
-    let tokens = tokenize(source)?;
+    let clean = source.trim_start_matches('\u{FEFF}');
+    let tokens = tokenize(clean)?;
     Parser::new(tokens, overrides).parse_scene(".")
 }
 
 pub fn parse_kinet_file(path: &Path, overrides: &HashMap<String, String>) -> Result<Scene, String> {
-    let src = std::fs::read_to_string(path)
+    let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let src = raw.trim_start_matches('\u{FEFF}');
     let base_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".".to_string());
-    let tokens = tokenize(&src)?;
+    let tokens = tokenize(src)?;
     Parser::new(tokens, overrides).parse_scene(&base_dir)
 }
 
@@ -2101,6 +2103,16 @@ mod tests {
     use super::{parse_kinet, parse_kinet_file};
     use std::collections::HashMap;
     use std::path::Path;
+
+    #[test]
+    fn strips_leading_utf8_bom() {
+        let src = "\u{FEFF}comp(w=1280, h=720, fps=30, dur=2.0)\n";
+        let sc = parse_kinet(src, &HashMap::new()).expect("UTF-8 BOM should be stripped cleanly");
+        assert_eq!(sc.comp.w, 1280);
+        assert_eq!(sc.comp.h, 720);
+        assert_eq!(sc.comp.fps, 30.0);
+        assert_eq!(sc.comp.dur, 2.0);
+    }
 
     #[test]
     fn parses_gargantua_black_hole_kinet() {

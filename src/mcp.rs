@@ -15,7 +15,7 @@ fn tool_schemas() -> Value {
     json!([
         {
             "name": "kine_check",
-            "description": "Parse and validate a .kinet script in pure Rust and return composition metadata.",
+            "description": "Parse and validate a .kinet script in pure Rust and return composition metadata. Shader selection guide for eval / render-video / export-ae: use --scene ocean | monolith | black-hole only for those three pre-compiled demos; for any other visual concept, write a custom .wgsl shader matching BHUniforms (and optional @fragment fn fs_mrt for After Effects split-pass export) and load it via shader(path=\"...\").",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -27,7 +27,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "kine_eval_frame",
-            "description": "Render a single frame of a .kinet script to PNG on GPU and return output path + timing ms.",
+            "description": "Render a single frame of a .kinet script to PNG on GPU and return output path + timing ms. Use this (or `kine-rs eval <script.kinet> --t <seconds> --out preview.png`) to visually verify before running full `render-video` or `export-ae`. Shader selection: use `--scene ocean | monolith | black-hole` only for those three built-in demos; write a custom .wgsl shader matching BHUniforms (with optional `@fragment fn fs_mrt` for After Effects split-pass export) for any other visual concept.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
