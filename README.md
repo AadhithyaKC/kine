@@ -4,6 +4,12 @@ A deterministic, GPU-accelerated motion graphics and procedural cinema engine wr
 
 Write declarative `.kinet` scripts—combining procedural raymarched shaders, vector/SVG graphics, kinetic typography, audio-reactive animation, and media plates—and render directly to 8-bit/10-bit video, inspect live with hot-reload, or export split-pass layers straight into Adobe After Effects.
 
+## Showcase
+
+| `black-hole` | `monolith` | `ocean` |
+| :---: | :---: | :---: |
+| ![Gargantua](media/gargantua.webp) | ![Monolith](media/monolith.webp) | ![Ocean](media/ocean.webp) |
+
 ---
 
 ## Key Features
